@@ -1,0 +1,313 @@
+"""Gymnasium environment for force-conditioned plug insertion, on any registered body.
+
+The env is the task above the contract: the episode draw, the TRUE and GIVEN socket frames, the
+reward, the success criterion and the time limit. Below the contract runs the body backend,
+which holds one command for one policy period and returns the observation in physical units
+plus one privileged record per control cycle. The env applies the contract's fixed scales.
+
+Two kinds of quantity, kept apart on purpose:
+
+  observed   what the body builds from its own sensors, in the GIVEN task frame.
+  true       the TRUE tool_tip in the TRUE socket frame, from the body's privileged records,
+             used only for the reward and the success criterion. Never observed.
+
+Frames. BASE = the body's world frame. Socket frames have their origin at the centre of the
+socket face, +z INTO the socket. TRUE = where the socket is; GIVEN = where the body is told it
+is (TRUE plus a pose error); GIVEN is the task frame. Units: metres, radians, newtons, seconds.
+"""
+
+import math
+
+import gymnasium as gym
+import numpy as np
+from gymnasium import spaces
+
+from .. import contract as C
+from ..bodies import make_body
+from ..tasks.plug_socket import PLUG_TYPES, insertion_object, sample_clearance, sample_plug
+
+DEFAULT_BODY = 'kinova_gen3_7dof'
+
+# Episode randomisation.
+START_HEIGHT_M = (0.030, 0.040)   # tip above the TRUE socket face, along TRUE -z
+START_XY_M = 0.005                # tip offset in TRUE x and y, +-
+START_YAW_DEG = 5.0               # tool about TRUE z, +-
+START_TILT_DEG = 2.0              # tool about TRUE x and about TRUE y, each +-
+TOOL_OFFSET_ERR_M = 0.001         # believed minus true tool offset, +-
+EPISODE_S = 30.0
+
+# Success and aborts.
+SEAT_TOL_M = 0.001                # TRUE depth >= seat - this ...
+SEAT_HOLD_CYCLES = 200            # ... for this many consecutive cycles (0.2 s)
+OVERLAP_ABORT_M = 0.0002          # plug-socket penetration that means the solver broke down
+
+# Reward v0, per policy step. GAMMA must equal the learner's discount: potential-based
+# shaping only leaves the optimal policy unchanged when the two agree.
+GAMMA = 0.99
+W_PROGRESS = 5.0
+W_FORCE = 1.0
+W_PEAK = 2.0
+PEAK_FREE_N = 15.0                # |F| above this is penalised
+W_JAM_F = 0.5
+W_JAM_TAU = 0.5
+W_ROUGH = 0.05
+W_TIME = 0.01
+R_SUCCESS = 100.0
+R_ABORT = -50.0
+PHI_SCALE = np.array([0.05, 0.05, 0.10])   # [m] x, y, (seat - depth)
+REWARD_SCALE_F = 20.0             # [N]
+REWARD_SCALE_TAU = 2.0            # [N.m]
+
+TERMINATIONS = ('success', 'overload', 'hold', 'gap', 'nan', 'overlap')
+
+_CONTACT = C.PHASES.index('CONTACT')
+_SEATED = C.PHASES.index('SEATED')
+
+
+def _rot(axis, a):
+    c, s = math.cos(a), math.sin(a)
+    if axis == 'x':
+        return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
+    if axis == 'y':
+        return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+class InsertionEnv(gym.Env):
+    """Plug insertion through the locked contract: 6 actions in, OBS_DIM observations out.
+
+    reset() options override one episode's draw (every random number is still drawn, in the
+    same order, so a seed means the same episode whatever is overridden):
+      plug_type        one of PLUG_TYPES
+      nominal_plug     True: mid-range dimensions instead of random ones
+      clearance_m      hole minus prong size, per axis [m]
+      kp               the body's reflex P gain [m/s per N]
+      start_height_m   tip above the TRUE face [m]
+      aligned          True: no start x/y offset, yaw or tilt
+      frame_error      False: GIVEN = the unshifted socket pose
+      tool_offset_error_m  believed minus true tool offset [m]
+      true_shift_xy_m  (dx, dy) [m]: the TRUE socket is moved this far in its own x, y after
+                       the start is placed, while GIVEN stays on the unshifted pose
+    """
+
+    metadata = {'render_modes': []}
+
+    def __init__(self, body=DEFAULT_BODY, models_dir=None, work_dir=None, pos_err_m=0.003,
+                 yaw_err_deg=3.0, tilt_err_deg=3.0, episode_s=EPISODE_S):
+        """body: a name in bodies.BODIES; models_dir and work_dir go to its backend.
+
+        pos_err_m, yaw_err_deg, tilt_err_deg: GIVEN-frame error ranges, +-, uniform.
+        pos_err_m in GIVEN x and y; yaw_err_deg about z; tilt_err_deg about x and about y,
+        each drawn independently.
+        """
+        super().__init__()
+        self.body = make_body(body, models_dir=models_dir, work_dir=work_dir)
+        self.pos_err_m = float(pos_err_m)
+        self.yaw_err_deg = float(yaw_err_deg)
+        self.tilt_err_deg = float(tilt_err_deg)
+        self.episode_cycles = int(round(episode_s / self.body.dt_s))
+
+        self.action_space = spaces.Box(-1.0, 1.0, shape=(C.ACTION_DIM,), dtype=np.float32)
+        self.observation_space = spaces.Box(-np.inf, np.inf, shape=(C.OBS_DIM,), dtype=np.float32)
+
+    # ── episode set-up ──────────────────────────────────────────────────────
+
+    def _draw(self, options):
+        """Every random number of the task's episode draw, in a fixed order, then the overrides."""
+        rng = self.np_random
+        o = dict(options or {})
+        plug_type = PLUG_TYPES[rng.integers(len(PLUG_TYPES))]
+        plug_type = o.get('plug_type', plug_type)
+        plug = sample_plug(rng, plug_type, nominal=bool(o.get('nominal_plug', False)))
+        ep = dict(
+            plug=plug,
+            clearance_m=sample_clearance(rng),
+            start_height_m=float(rng.uniform(*START_HEIGHT_M)),
+            start_xy_m=rng.uniform(-START_XY_M, START_XY_M, 2),
+            start_yaw_rad=math.radians(rng.uniform(-START_YAW_DEG, START_YAW_DEG)),
+            start_tilt_rad=np.radians(rng.uniform(-START_TILT_DEG, START_TILT_DEG, 2)),
+            frame_pos_err_m=rng.uniform(-self.pos_err_m, self.pos_err_m, 2),
+            frame_yaw_err_rad=math.radians(rng.uniform(-self.yaw_err_deg, self.yaw_err_deg)),
+            frame_tilt_err_rad=np.radians(rng.uniform(-self.tilt_err_deg, self.tilt_err_deg, 2)),
+            tool_offset_error_m=float(rng.uniform(-TOOL_OFFSET_ERR_M, TOOL_OFFSET_ERR_M)),
+            true_shift_xy_m=np.zeros(2),
+        )
+        for key in ('clearance_m', 'start_height_m', 'tool_offset_error_m'):
+            if key in o:
+                ep[key] = float(o[key])
+        if o.get('aligned', False):
+            ep['start_xy_m'] = np.zeros(2)
+            ep['start_yaw_rad'] = 0.0
+            ep['start_tilt_rad'] = np.zeros(2)
+        if o.get('frame_error', True) is False:
+            ep['frame_pos_err_m'] = np.zeros(2)
+            ep['frame_yaw_err_rad'] = 0.0
+            ep['frame_tilt_err_rad'] = np.zeros(2)
+        if 'true_shift_xy_m' in o:
+            ep['true_shift_xy_m'] = np.asarray(o['true_shift_xy_m'], dtype=float)
+        unknown = set(o) - {'plug_type', 'nominal_plug', 'clearance_m', 'kp', 'start_height_m',
+                            'aligned', 'frame_error', 'tool_offset_error_m', 'true_shift_xy_m'}
+        if unknown:
+            raise ValueError(f'insertion_env: unknown reset options {sorted(unknown)}')
+        return ep
+
+    def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)
+        ep = self._draw(options)
+        plug = ep['plug']
+        obj = insertion_object(plug, ep['clearance_m'])
+        p_tip, R_tool = self.body.settled_tip(obj)
+
+        # Unshifted socket pose S0 from the start draw: the tool, seen from S0, is turned by
+        # yaw then tilt and sits at (dx, dy, -h).
+        R_s0_tool = (_rot('z', ep['start_yaw_rad']) @ _rot('x', ep['start_tilt_rad'][0])
+                     @ _rot('y', ep['start_tilt_rad'][1]))
+        R0 = R_tool @ R_s0_tool.T
+        dx, dy = ep['start_xy_m']
+        o0 = p_tip - R0 @ np.array([dx, dy, -ep['start_height_m']])
+
+        sx, sy = ep['true_shift_xy_m']
+        self.R_true = R0
+        self.o_true = o0 + R0 @ np.array([sx, sy, 0.0])
+        ex, ey = ep['frame_pos_err_m']
+        R_err = (_rot('z', ep['frame_yaw_err_rad']) @ _rot('x', ep['frame_tilt_err_rad'][0])
+                 @ _rot('y', ep['frame_tilt_err_rad'][1]))
+        self.R_given = R0 @ R_err
+        self.o_given = o0 + R0 @ np.array([ex, ey, 0.0])
+
+        kp_gain = (options or {}).get('kp')
+        res = self.body.reset(obj, (self.o_true, self.R_true), (self.o_given, self.R_given),
+                              ep['tool_offset_error_m'], OVERLAP_ABORT_M, self.np_random,
+                              kp_gain=kp_gain)
+
+        self.ep = ep
+        self.plug = plug
+        self.seat = plug.seat_depth
+        self.k = 0
+        self.steps = 0
+        self.seat_run = 0
+        self.a_prev = None
+        self.sum_f_des = 0.0
+        self.peak_f_n = 0.0
+        self.peak_F = 0.0
+        self.disagree = 0
+        self.term_totals = {}
+        rec = res.cycles[-1]
+        self.phi_prev = self._phi(rec.tip_base)
+        obs = C.normalize(res.obs)
+        return obs, self._step_info(self._true_depth(rec.tip_base), rec.believed_depth_m,
+                                    rec.phase, {}, None)
+
+    # ── helpers ─────────────────────────────────────────────────────────────
+
+    def _true_tip(self, tip_base):
+        """TRUE tool_tip in the TRUE socket frame [m]; z is the TRUE depth."""
+        return self.R_true.T @ (tip_base - self.o_true)
+
+    def _true_depth(self, tip_base):
+        return float(self._true_tip(tip_base)[2])
+
+    def _phi(self, tip_base):
+        x, y, depth = self._true_tip(tip_base)
+        return -float(np.linalg.norm([x / PHI_SCALE[0], y / PHI_SCALE[1],
+                                      (self.seat - depth) / PHI_SCALE[2]]))
+
+    def _step_info(self, true_depth, believed_depth, phase, terms, reason):
+        return dict(reward_terms=terms, true_depth_m=true_depth, believed_depth_m=believed_depth,
+                    phase=int(phase), termination=reason)
+
+    def _seat_check(self, rec):
+        """Per-cycle success check, run by the body on every cycle."""
+        true_depth = self._true_depth(rec.tip_base)
+        self.seat_run = self.seat_run + 1 if true_depth >= self.seat - SEAT_TOL_M else 0
+        return self.seat_run >= SEAT_HOLD_CYCLES
+
+    # ── policy step ─────────────────────────────────────────────────────────
+
+    def step(self, action):
+        a, cmd = C.action_to_command(action)
+        f_des = cmd[0]
+        res = self.body.step(cmd, stop=self._seat_check)
+        reason = res.abort if res.abort is not None else ('success' if res.stopped else None)
+
+        n = 0
+        force_err_sum = 0.0
+        peak_F = 0.0
+        jam_f_sum = 0.0
+        jam_tau_sum = 0.0
+        for rec in res.cycles:
+            w = rec.wrench_tool
+            self.k += 1
+            n += 1
+            F = float(np.linalg.norm(w[:3]))
+            peak_F = max(peak_F, F)
+            jam_f_sum += float(np.hypot(w[0], w[1]))
+            jam_tau_sum += float(np.hypot(w[3], w[4]))
+            if rec.phase >= _CONTACT:
+                force_err_sum += abs(rec.f_n - f_des)
+            self.peak_f_n = max(self.peak_f_n, rec.f_n) if math.isfinite(rec.f_n) else self.peak_f_n
+        last = res.cycles[-1]
+        true_depth = self._true_depth(last.tip_base)
+        believed_depth = last.believed_depth_m
+
+        self.steps += 1
+        self.sum_f_des += f_des
+        self.peak_F = max(self.peak_F, peak_F)
+
+        terminated = reason is not None
+        truncated = (not terminated) and self.k >= self.episode_cycles
+
+        # Reward v0.
+        phi_now = 0.0 if terminated else self._phi(last.tip_base)
+        terms = {
+            'progress': W_PROGRESS * (GAMMA * phi_now - self.phi_prev),
+            'force': -W_FORCE * (force_err_sum / n) / REWARD_SCALE_F,
+            'peak': -W_PEAK * max(0.0, (peak_F - PEAK_FREE_N) / REWARD_SCALE_F) ** 2,
+            'jam_force': -W_JAM_F * (jam_f_sum / n) / REWARD_SCALE_F,
+            'jam_torque': -W_JAM_TAU * (jam_tau_sum / n) / REWARD_SCALE_TAU,
+            'roughness': 0.0 if self.a_prev is None
+            else -W_ROUGH * float(np.sum((a - self.a_prev) ** 2)),
+            'time': -W_TIME,
+            'terminal': (R_SUCCESS if reason == 'success'
+                         else R_ABORT if terminated else 0.0),
+        }
+        for key, v in terms.items():
+            if not math.isfinite(v):
+                terms[key] = 0.0         # a NaN step is scored by its terminal alone
+        reward = float(sum(terms.values()))
+        for key, v in terms.items():
+            self.term_totals[key] = self.term_totals.get(key, 0.0) + v
+        self.phi_prev = phi_now
+        self.a_prev = a
+
+        believed_seated = last.phase == _SEATED
+        true_seated = self.seat_run >= SEAT_HOLD_CYCLES
+        if believed_seated != true_seated:
+            self.disagree += 1
+
+        obs = C.normalize(res.obs)
+        if not np.all(np.isfinite(obs)):
+            obs = np.nan_to_num(obs, nan=0.0, posinf=0.0, neginf=0.0)
+            if not terminated:
+                reason, terminated, truncated = 'nan', True, False
+        info = self._step_info(true_depth, believed_depth, last.phase, terms, reason)
+        if terminated or truncated:
+            info['episode_summary'] = self._episode_summary(
+                reason if terminated else 'time_limit', true_depth, believed_depth)
+        return obs, reward, terminated, truncated, info
+
+    def _episode_summary(self, reason, true_depth, believed_depth):
+        return dict(
+            plug_type=self.plug.plug_type, clearance_m=self.ep['clearance_m'], kp=self.body.kp,
+            tool_offset_true_m=self.body.tool_offset_true,
+            tool_offset_believed_m=self.body.tool_offset_believed,
+            termination=reason, true_depth_m=true_depth, believed_depth_m=believed_depth,
+            seat_m=self.seat, mean_f_des_N=self.sum_f_des / self.steps,
+            peak_f_n_N=self.peak_f_n, peak_F_N=self.peak_F, length_steps=self.steps,
+            length_s=self.k * self.body.dt_s, seated_disagree_steps=self.disagree,
+            reward_totals=dict(self.term_totals),
+            interventions=self.body.interventions())
+
+    def close(self):
+        self.body.close()
+        super().close()

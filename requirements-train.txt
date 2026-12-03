@@ -1,0 +1,8 @@
+# Training stack, installed into the venv that carries kinova-adapter's src/kinova_py/requirements.txt:
+#   python3 -m pip install -r requirements-train.txt
+# The torch wheel is the CUDA 12.8 build: Blackwell GPUs (RTX 50xx) need CUDA >= 12.8.
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.11.0+cu128
+gymnasium==1.4.0
+stable-baselines3==2.9.2
+tensorboard==2.21.0

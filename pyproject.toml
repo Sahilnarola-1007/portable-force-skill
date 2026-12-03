@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "portable-force-skill"
+version = "0.1.0"
+description = "Policy side of a force-conditioned insertion skill: interface contract, task environment, training."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy==2.5.4",
+    "gymnasium==1.4.0",
+]
+
+[project.optional-dependencies]
+# Physics checks of the plug and socket geometry, without any body.
+test = ["pytest==9.2.0", "mujoco==3.15.0"]
+# Training stack: install requirements-train.txt instead, it carries the CUDA wheel index.
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
