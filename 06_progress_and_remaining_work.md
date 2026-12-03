@@ -1,84 +1,74 @@
 # Progress and Remaining Work
 
-Status as of **19 September 2026**. All measured figures are from the real Kinova Gen3 or the lab PC unless marked otherwise.
+Last updated: December 2026. Measured figures are from the real Kinova Gen3 or the lab PC unless marked as simulation. Sources and conditions for every number are in the [kinova-adapter](https://github.com/Sahilnarola-1007/kinova-adapter) README.
 
-Where the project stands in one line: **the engineering stack underneath the policy is built and measured; the policy itself trains next; the research result (the portability figure) comes after that.**
+**Where the project stands:** the robot-specific adapter is built, released and validated in contact on the real arm. The insertion environment is built. Policy training is next, then the real-arm insertion campaign and the portability study.
 
 ## 1. Summary by stage
 
 | Stage | What it delivers | Status |
 |---|---|---|
-| A. Problem definition and design | Goal proposal, objectives, locked interface contract, literature review, system block diagrams | ✅ Done |
-| B. Robot-specific adapter (below the contract) | 1 kHz loop, forward / inverse kinematics, admittance reflex, safety filter, mock-buildable stack | 🟡 Components done and measured in isolation; hardware integration in progress |
-| C. Contract-side infrastructure | Phase machine, observation publisher, manifest, conformance test, log schema | ⬜ Not started (gated on B) |
-| D. Simulation and training | MuJoCo environment, domain randomisation, SAC training, ONNX export | ⬜ Not started (gated on C) |
-| E. Hardware validation | Frozen policy on the real Gen3, ~100-trial anchor campaign, baselines, policy-rate sweep | ⬜ Not started |
-| F. Portability study | Ported adapters on simulated bodies, untuned-adapter series, ablations, primary figure | ⬜ Not started |
-| G. Write-up and release | Paper, figures, public code release | ⬜ Not started |
+| A. Problem definition and design | Goal proposal, objectives, interface contract, literature review, system diagrams | Done |
+| B. Robot-specific adapter | 1 kHz loop, kinematics, admittance reflex, safety filter, gravity compensation, mock build | **Done.** Released as kinova-adapter v1.0, validated in contact on the real Gen3 |
+| C. Contract-side infrastructure | Phase detector, task frame, observation builder, manifest, conformance test, log schema | **Partly done.** Phase detector, task-frame freeze and observation are built in simulation; the hardware observation builder, manifest and conformance test remain |
+| D. Simulation and training | MuJoCo model, insertion environment, randomisation, reward, SAC training, ONNX export | **In progress.** Model, environment, randomisation and reward are built; training is next |
+| E. Hardware validation | Frozen policy on the real Gen3, insertion campaign, baselines, policy-rate sweep | Not started |
+| F. Portability study | Ported adapters, untuned-adapter series, ablations, primary figure | Not started |
+| G. Write-up and release | Paper, figures, code release | **In progress.** Adapter released; paper draft started |
 
 ## 2. Completed work
 
-| Item | Result | Evidence |
-|---|---|---|
-| Six-DOF velocity-based admittance controller (~13 Hz) | Constant-force surface wiping holds ≈ 5 N with a steady-state band of ±0.5 N while tracing a lateral pattern at 0.02 m/s | Working on hardware |
-| Diagnosis of the high-level loop limit | ~13 Hz; the Kortex twist command takes ~73 ms per round trip while the control mathematics takes 0.2 ms — the reason for the 1 kHz migration | Measured |
-| Kinematics library | Classical-DH forward kinematics, numerical Jacobian, iterative damped-least-squares pose solver — written from scratch, FK residual vs. vendor pose 8–13 mm / ~1.5° (a known 7 mm tool-offset bookkeeping difference accounts for most of it) | Verified on hardware; unit-tested |
-| 1 kHz low-level loop | Feedback read, position hold, single-joint sinusoid tracking | Working on hardware |
-| Command integration scheme | Anchoring the command to the measured position leaked 96.5 % of a 5° command; anchoring to the previous command reproduced 5.0029° with 0.08° RMS error | Diagnosed and fixed on hardware |
-| Real-time scheduling | SCHED_FIFO + CPU core pinning takes cycle-time standard deviation from 284 µs to 2.3 µs with zero deadline misses | Measured |
-| Servo model (joint 7) | First-order fit, time constant ≈ 16 ms, ~10 Hz bandwidth — order of magnitude only | Inferred from two experiments |
-| Low-level servoing mode | Joint *position* commands chosen over joint *velocity*: in velocity mode a joint coasts if command packets stop, with no fault raised; position mode stops because the target stops advancing | Measured on hardware, 17 Sep 2026 |
-| Force sign convention | Pressing into the surface produces negative Fz; the controller consumes the negated value | Verified on hardware |
-| Differential IK for the 1 kHz loop | Finite-difference Jacobian, LDLᵀ solve; mean 1.88 µs, p99.9 2.98 µs against a 1000 µs budget; no heap allocation on the hot path | Benchmarked, N = 10⁶ |
-| Safety filter | Three clipping sites (force, Cartesian, joint) with an intervention counter; worst p99.9 ≤ 40 ns across four scenarios; counter invariants verified | 26 unit tests + benchmark |
-| Mock Kortex SDK | Entire stack builds and tests with no robot attached (`-DUSE_KORTEX_MOCK`, default ON) | Builds |
-| Perception pipeline ⚠ | YOLOv8 detection + FoundationPose (mesh-free) set up on the lab GPU; accuracy on the socket not yet measured | Set up; accuracy pending |
+**Hardware: Kinova Gen3 7-DOF**
 
-## 3. In progress
-
-| Item | Purpose |
+| Item | Result |
 |---|---|
-| Integrating reflex + safety filter + differential IK into the 1 kHz loop on hardware ⚠ | The integrated adapter; produces the cycle-time histogram under full load |
-| Connector / socket fixture selection and procurement | Fixes the task, clearance, seating depth and time limit before the first reported run |
-| Hardware verification items: raw F/T sign before software rotation, sensor noise floor, servo lag on the limited joints | Gate the contact phase machine thresholds and the safety bounds |
+| 1 kHz low-level loop with the full control chain | Own DLS IK, three-site safety filter and admittance reflex running at 1 kHz through Kortex low-level servoing |
+| 5 N force hold on a rigid surface | f_n 4.999 ± 0.128 N, 100 % in contact |
+| 5 N wipe on a rigid surface | f_n 4.976 ± 0.443 N, 100 % in contact |
+| Safety | 0 safety-filter interventions, 0 aborts and no overload across the hold and wipe runs |
+| Control chain compute | p50 9.1 to 9.5 µs per cycle against a 1000 µs budget |
+| Command integration | Anchoring the command to the measured position leaked 96.5 % of a commanded motion; anchoring it to the previous command fixed it ([kinova-servo-gain](https://github.com/Sahilnarola-1007/kinova-servo-gain)) |
+| Low-level servoing mode | Joint position commands chosen over joint velocity: in velocity mode a joint keeps moving when command packets stop, with no fault raised |
+| Force sign convention | Pressing on the tool reads negative Fz in the tool frame |
+| High-level interface limit | The Kortex high-level twist command takes about 73 ms per call, capping that path near 13 Hz; this is why the loop moved to 1 kHz low-level servoing |
 
-## 4. Remaining work
+**Off-robot and simulation**
+
+| Item | Result |
+|---|---|
+| DLS IK solve | mean 1.90 µs, p99.9 3.04 µs (N = 10⁶) |
+| Safety filter, one full cycle | p99.9 ≤ 40 ns |
+| Gravity compensation | Model-based removal of tool weight and sensor bias, checked in simulation across seven tool orientations |
+| MuJoCo model of the arm, F/T sensor and tool | Forward kinematics agrees with MuJoCo to 0.47 mm over 222 poses; simulated F/T reading matches the summed contact force to 0.29 % |
+| Reflex robustness sweep (simulation) | 20 of 20 contact-stiffness and reflex-gain cells converge to the 5 N target |
+| Insertion environment (simulation) | Gymnasium environment with procedural plugs and sockets, the 39-element contract observation, a four-phase detector, per-episode randomisation and the reward, running the same compiled control chain as the real arm |
+| Build and test without the robot | Mock Kortex SDK; continuous integration builds and tests on every push |
+
+## 3. Remaining work
 
 | Order | Item | Delivers |
 |---|---|---|
-| 1 | Contact test on hardware with the 1 kHz reflex | The O2 force band, measured against the ±0.5 N reference |
-| 2 | Phase table and target source; task-frame latch | The phase one-hot and a stable task frame during contact |
-| 3 | Manifest mechanism and observation publisher | The contract implemented end to end on hardware |
-| 4 | Full-stack integration with a scripted dummy action; frozen log schema | Proof the loop closes; the log format used for every later trial |
-| 5 | Public adapter repository, figures, force-hold video | The engineering artifact, released |
-| 6 | MuJoCo environment implementing the contract; conformance test | Byte-identical observation/action encoding in sim and on hardware |
-| 7 | Train version 1 (fixed force), 3 seeds; ONNX export + manifest + hash | The frozen policy |
-| 8 | Deploy on the real Gen3; ~100-trial anchor campaign; baselines; policy-rate sweep | First real results; O1 anchor; O4 curve |
-| 9 | Version 2 (policy-commanded force) | The full force-conditioned form |
-| 10 | Ported adapters on simulated bodies; untuned-adapter series; ablations; second real body if lab access allows | The primary figure; test of the vz hypothesis |
-| 11 | Write-up, figures, code release, submission | Paper (target: IEEE RA-L or IEEE CASE) |
+| 1 | Train the insertion policy with SAC, 3 seeds; export to ONNX with its manifest and SHA-256 hash | The frozen policy |
+| 2 | Observation builder in C++ for the hardware loop, with an equivalence test against the simulation version; frozen log schema | Identical observation encoding in simulation and on hardware |
+| 3 | Hardware readiness: repeat the force hold at the current IK damping, add the approach law and a retract after overload to the hardware runner, check the overload limit against the sensor rating, measure the real connector and fixture | A hardware loop that matches the simulation |
+| 4 | Deploy the frozen policy on the real Gen3; insertion campaign of about 100 trials; baselines; policy-rate sweep | First insertion results, the O1 anchor and the O4 curve |
+| 5 | Ported adapters, starting with the Gen3 6-DOF in simulation; untuned-adapter series; ablations; a second real body if lab access allows | The primary figure and the test of the vz hypothesis |
+| 6 | Camera perception of the socket pose, replacing the taught pose | Removes the taught-pose assumption, after v1 |
+| 7 | Write-up, figures, release of the policy and manifest, submission | Paper (target: IEEE RA-L) |
 
-## 5. Timeline
+Under schedule pressure, objectives O1 and O2 are protected. The number of ported bodies is reduced before any baseline or ablation is cut, and hardware conditions are reduced before the number of trials within a condition, since a condition measured with too few trials cannot settle the claim.
 
-| Window | Focus |
-|---|---|
-| Late September 2026 | Integrated 1 kHz stack on hardware; contact test; contract-side infrastructure |
-| October 2026 | MuJoCo environment; train and freeze version 1; deploy on the real Gen3; anchor campaign; baselines |
-| Early November 2026 | Portability study across simulated bodies; ablations; version 2 |
-| **Mid-November 2026** | **Write-up, figures and code release — expected project completion** |
+## 4. Known gaps carried forward
 
-The project — hardware campaign, portability study, write-up and code release — is expected to be complete by **mid-November 2026**. Under schedule pressure, objectives O1 and O2 are protected: the number of ported bodies is reduced before any baseline or ablation is cut, and hardware conditions are reduced before the number of trials within a condition, since a condition measured with too few trials cannot settle the claim.
+- The hardware force results were taken at IK damping λ = 0.05 with a scripted force command. The current value is λ = 0.01, and no policy has run on hardware yet.
+- The 40 N overload limit has not been checked against the F/T sensor's rated load.
+- Cross-robot evaluation has not started.
 
-## 6. How the existing code repositories fit
+## 5. Code
 
-All code lives in public repositories at [github.com/Sahilnarola-1007](https://github.com/Sahilnarola-1007). This repository contains only documentation.
-
-| Repository | Layer | Role |
+| Repository | Layer | Contents |
 |---|---|---|
-| `kinova-kinematics` | Adapter | Classical-DH forward kinematics, Jacobian, damped-least-squares IK |
-| `admittance-controller` | Adapter | Velocity-based admittance / force controller (the ~13 Hz wipe controller; reflex ported to 1 kHz) |
-| `mae-sensor-driver` | Adapter / hardware | Driver and conditioning for the MAE 6-axis F/T sensor |
-| `kinova-wrapper` | Adapter / hardware | Kortex low-level interface, 1 kHz cyclic loop, mock SDK |
-| `surface-wipe`, `wipe-msgs` | Portfolio demo | Constant-force surface wiping (not a research task) |
-| `kinova-moveit-bridge` | Tooling | MoveIt bridge used during earlier integration |
-| `kinova-adapter` (planned) | Adapter | The integrated 1 kHz stack: safety filter → reflex → DLS IK, released as one buildable package |
+| [kinova-adapter](https://github.com/Sahilnarola-1007/kinova-adapter) | Adapter, simulation, training environment | `kinova_kinematics` (FK, Jacobian, DLS IK, safety filter), `kinova_lowlevel` (control cycle, gravity compensation, phase detector, 1 kHz hardware runner), `kinova_wrapper` (Kortex interface and mock SDK), `mae_sensor_driver` (F/T sensor node), `kinova_sim` (MuJoCo model), `kinova_py` (Python binding and insertion environment), plus the hardware results |
+| [kinova-servo-gain](https://github.com/Sahilnarola-1007/kinova-servo-gain) | Supporting experiment | Single-joint servo experiment that established commanded-anchor integration |
+
+The earlier per-component repositories are superseded by kinova-adapter.

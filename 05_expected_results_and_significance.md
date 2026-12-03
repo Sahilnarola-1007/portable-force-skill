@@ -1,12 +1,12 @@
 # Expected Results, Significance and Implications
 
-> No success rate has been measured yet. Everything in this file is stated as an expectation or a hypothesis, and the narrative for both outcomes is written down **before** the numbers exist — so that what a result means is decided in advance, not after seeing it.
+> No insertion success rate has been measured yet. Everything in this file is stated as an expectation or a hypothesis, and the narrative for both outcomes is written down **before** the numbers exist, so what a result means is decided in advance, not after seeing it. The one exception is O2, which is partly measured (see below).
 
 ## 1. Expected findings
 
 | Objective | Expected finding (hypothesis) | What it would look like in the results |
 |---|---|---|
-| **O2 — reflex** | The 1 kHz admittance reflex holds a commanded normal force in steady contact within ±0.5 N on the real Gen3, with the policy at ~30 Hz and differential IK inside the loop. | A force-tracking plot in contact; a cycle-time histogram under full load with the tail (p99.9) reported, not just the mean. |
+| **O2 — reflex** | The 1 kHz admittance reflex holds a commanded normal force in steady contact within ±0.5 N on the real Gen3, with the policy at ~30 Hz and differential IK inside the loop. | A force-tracking plot in contact; a cycle-time histogram under full load with the tail (p99.9) reported, not just the mean. **Partly measured:** under a scripted constant 5 N command the reflex held 4.999 ± 0.128 N on a rigid surface and 4.976 ± 0.443 N while wiping, with zero safety-filter interventions. The same test with the policy in the loop is still to come. |
 | **O3 — safety filter** | Zero bound violations across every reported run, with every intervention counted. Under nominal operation the filter should almost never activate, because bounds are set outside the trained action range. | Intervention count per run, target zero. A non-zero count is itself a finding: the bounds and the training distribution disagree. |
 | **O1 — portability (anchor)** | The frozen policy achieves a stated insertion success rate on the real Kinova Gen3 with zero gradient steps on the policy. ~100 classified trials, Wilson interval. | The leftmost point of the primary figure, with its interval. This number is the reference for everything else. |
 | **O1 — portability (ported bodies)** | On simulated bodies with only the adapter re-implemented, success rate stays within the declared margin (proposed 15 points) of the anchor. | The remaining points of the primary figure: frozen-tuned, frozen-untuned, and retrained-baseline series, each with intervals; the same ONNX hash reported under every body. |
@@ -42,10 +42,10 @@ A vision-language planner is strong at deciding *which* socket and roughly *wher
 
 | Type | Contribution | Status |
 |---|---|---|
-| Practical | A 1 kHz robot-specific adapter (from-scratch FK / DLS IK, admittance reflex, safety filter with counted interventions) that builds and tests without the robot attached | Components measured in isolation; integration in progress |
-| Practical | A written, versioned, unit-testable interface contract plus manifest (normalisation constants, safety bounds, ONNX hash) as a portable skill format | Specified; manifest mechanism in progress |
+| Practical | A 1 kHz robot-specific adapter (from-scratch FK / DLS IK, admittance reflex, safety filter with counted interventions) that builds and tests without the robot attached | Released as [kinova-adapter](https://github.com/Sahilnarola-1007/kinova-adapter) v1.0; validated in contact on the real Gen3 |
+| Practical | A written, versioned, unit-testable interface contract plus manifest (normalisation constants, safety bounds, ONNX hash) as a portable skill format | Contract implemented in the insertion environment; manifest and ONNX hash follow training |
 | Methodological | A porting procedure with logged person-hours, so "two to three weeks per arm" becomes a measurement | Defined; first port not yet performed |
-| Empirical | Real-hardware insertion results on a Kinova Gen3 with confidence intervals, classified failures, and a policy-rate sensitivity curve | Not yet measured |
+| Empirical | Real-hardware insertion results on a Kinova Gen3 with confidence intervals, classified failures, and a policy-rate sensitivity curve | Force hold and wipe measured on hardware; insertion results not yet measured |
 | Theoretical / scientific | A test of the hypothesis that the contact-normal descent channel is what couples a learned contact skill to a specific body | Hypothesis stated; untuned-adapter series planned |
 
 ## 5. Stated limitations (carried into every presentation of the results)
@@ -54,8 +54,9 @@ A vision-language planner is strong at deciding *which* socket and roughly *wher
 2. Every target arm requires a mounted, calibrated **external six-axis F/T sensor**. Its cost and integration effort are not counted in the adapter estimate.
 3. The **contact gap** between simulation and hardware is the classic failure point for this class of work. Domain randomisation, bounded residual adaptation and hardware tuning reduce it; they do not remove it.
 4. The safety filter is **engineered clipping**, not a formal certificate. A formal barrier is named as future work.
-5. The **task-frame latch** rules out curved-surface tasks where the contact normal moves during contact.
+5. The **frozen task frame** rules out curved-surface tasks where the contact normal moves during contact.
 6. **One task family.** Task breadth is what the next project is for.
+7. **v1 uses a taught socket pose.** Camera perception is deferred; training randomises the task-frame error so the policy tolerates an imperfect estimate.
 
 ## 6. Where this goes after the project (direction, not plan)
 

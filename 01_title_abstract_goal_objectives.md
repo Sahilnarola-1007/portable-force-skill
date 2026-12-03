@@ -3,7 +3,7 @@
 
 **Sahil Narola** — Advanced Biomechatronics and Locomotion Laboratory (ABL), Carleton University, Ottawa, Canada
 Supervisor: Prof. Mojtaba Ahmadi
-Status: graduate research project, in progress (document date: 19 September 2026)
+Status: graduate research project, in progress. Code: [kinova-adapter](https://github.com/Sahilnarola-1007/kinova-adapter)
 
 ---
 
@@ -11,7 +11,7 @@ Status: graduate research project, in progress (document date: 19 September 2026
 
 Contact-rich assembly tasks such as connector insertion are hard to automate because success depends on regulating contact force, not on following a position trajectory. Most recent force-learning research runs on torque-controlled research arms, while the deployed industrial fleet is dominated by cobots commanded through position and velocity interfaces. A second barrier is that a learned contact skill is normally tied to the arm it was trained on, because the robot's dynamics are absorbed into the network weights; moving it to a new arm costs new data, new gradient steps, and a new checkpoint whose earlier safety evidence no longer applies.
 
-This project targets the second barrier. A force-conditioned policy is trained once in simulation and then frozen. It communicates with the robot only through a **locked interface contract** — 38 observation elements up (40 in version 2) and 6 action elements down — in which no robot-specific quantity appears. Everything that depends on the robot body (kinematics, a 1 kHz admittance reflex, force-sensor calibration, safety bounds) lives below that contract inside an engineered **adapter**. The goal is to show that the same frozen policy performs a contact-rich insertion on a different robot body after the adapter alone is re-implemented, with zero target-robot data and zero gradient steps on the policy. The method assumes an external six-axis force/torque sensor at the wrist of every target arm; this is a stated precondition, not a result. Validation is on a real Kinova Gen3 7-DOF. Cross-body evidence is planned primarily in simulation, with one additional real body of the same family (Gen3 6-DOF) as a stretch objective. The claim is **architectural portability, not hardware agnosticism**.
+This project targets the second barrier. A force-conditioned policy is trained once in simulation and then frozen. It communicates with the robot only through a **locked interface contract** (39 observation elements up and 6 action elements down) in which no robot-specific quantity appears. Everything that depends on the robot body (kinematics, a 1 kHz admittance reflex, force-sensor calibration, safety bounds) lives below that contract inside an engineered **adapter**. The goal is to show that the same frozen policy performs a contact-rich insertion on a different robot body after the adapter alone is re-implemented, with zero target-robot data and zero gradient steps on the policy. The method assumes an external six-axis force/torque sensor at the wrist of every target arm; this is a stated precondition, not a result. Validation is on a real Kinova Gen3 7-DOF. Cross-body evidence is planned primarily in simulation, with one additional real body of the same family (Gen3 6-DOF) as a stretch objective. The claim is **architectural portability, not hardware agnosticism**.
 
 ---
 
