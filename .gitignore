@@ -3,3 +3,9 @@ __pycache__/
 .pytest_cache/
 build/
 dist/
+# Training outputs belong outside the repository; this catches a run pointed inside it.
+runs/
+checkpoints/
+tb/
+final_model.zip
+episodes.csv

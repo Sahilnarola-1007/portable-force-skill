@@ -20,7 +20,7 @@ The **policy side**: everything above the interface contract, the same for every
 | Task geometry | `src/portable_force_skill/tasks/plug_socket.py` | Procedural plugs and sockets (four connector types, dimensions drawn per episode), handed to a body as MJCF fragments, so every body inserts the same plug into the same socket |
 | Insertion environment | `src/portable_force_skill/envs/insertion.py` | Gymnasium environment: episode randomisation (plug, clearance, start pose, task-frame error, tool-offset error), reward, success criterion, time limit |
 | Body registry | `src/portable_force_skill/bodies.py` | Body name → backend; the only module that reaches robot code |
-| Training and export | — | Not written yet |
+| Training and export | `scripts/train_sac.py` | SAC training; export not written yet |
 
 Everything robot-specific sits below the contract, in a **body backend**. The first one is the
 Kinova Gen3 7-DOF (`kinova_gen3_7dof`) in **[kinova-adapter](https://github.com/Sahilnarola-1007/kinova-adapter)**
