@@ -80,7 +80,50 @@ line gives the step count and the final lateral distance.
 **Does not prove.** That the abort fires before the tip reaches below the face plane; it is a
 distance limit, not a depth limit.
 
-## 5. `test_gymnasium_check_env`
+## 5. `test_difficulty_zero_removes_frame_error`
+
+**Goal.** At difficulty 0 there is no GIVEN-frame error at all: the body is told exactly where
+the socket is.
+
+**How.** Difficulty 0, then 20 resets with seeds 0–19 and no options.
+
+**Pass.** On every reset, the drawn position, yaw and tilt errors are exactly 0, the GIVEN
+origin and rotation equal the TRUE ones exactly, and the episode draw records difficulty 0.
+
+## 6. `test_difficulty_scales_only_frame_error`
+
+**Goal.** The difficulty scales the GIVEN-frame error and nothing else, and the default is the
+full ranges.
+
+**How.** For each of seeds 0–19, reset three times with the same seed: the env's default, then
+difficulty 1.0, then difficulty 0.5.
+
+**Pass.**
+- The default draw is identical to difficulty 1.0, in every frame error and every other draw.
+- At 1.0 the errors are within the constructor's ranges (±3 mm, ±3°, ±3°).
+- At 0.5 every frame error is exactly half its value at 1.0.
+- At 0.5 the plug (type and dimensions), clearance, start height, start x/y, start yaw and
+  tilt, tool-offset error and the body's reflex kp are identical to 1.0.
+
+**Does not prove.** That the halved draw is uniform over the halved range; that follows from
+scaling a uniform draw, and is not sampled here.
+
+## 7. `test_difficulty_in_summary`
+
+**Goal.** The difficulty an episode was played at reaches the episode summary (and from there
+the training CSV).
+
+**How.** An env with a 0.1 s episode limit, difficulty 0.25, all-zero actions until the episode
+ends.
+
+**Pass.** The summary's `difficulty` is 0.25.
+
+## 8. `test_set_difficulty_rejects_out_of_range`
+
+**Goal.** Only values in [0, 1] are accepted: −0.1, 1.1 and NaN each raise `ValueError`, and
+leave the difficulty at its previous value.
+
+## 9. `test_gymnasium_check_env`
 
 **Goal.** gymnasium's own checker accepts the env: spaces, reset/step signatures and return
 types, and reset determinism under a seed. The render check is skipped (no render modes). The

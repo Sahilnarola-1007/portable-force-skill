@@ -39,6 +39,7 @@ from stable_baselines3.common.callbacks import BaseCallback, CallbackList, Check
 # insertion environment together with the discount factor its reward was designed for.
 from portable_force_skill import contract as C
 from portable_force_skill.bodies import BODIES
+from portable_force_skill.curriculum import CurriculumLevels
 from portable_force_skill.envs.insertion import GAMMA, InsertionEnv
 
 # The root folder of this repository (one level above scripts/). Used to record its git state.
@@ -71,6 +72,10 @@ def parse_args():
     p.add_argument('--models-dir', default=os.environ.get('KINOVA_SIM_MODELS_DIR'),
                    help="passed to the body backend; default $KINOVA_SIM_MODELS_DIR, else the "
                         "backend's own default")
+    # Start with no GIVEN-frame error and raise it in levels as the policy succeeds (see
+    # portable_force_skill/curriculum.py). Off: the full error ranges from the first episode.
+    p.add_argument('--curriculum', action='store_true',
+                   help='curriculum on the GIVEN-frame error')
     return p.parse_args()
 
 
@@ -136,6 +141,8 @@ class EpisodeCsv(BaseCallback):
             # and the force along the contact normal [N], positive = pressing.
             'final_lateral_mm': s['final_lateral_mm'],
             'final_fn_N': s['final_fn_N'],
+            # Scale of the GIVEN-frame error this episode was played at (1.0 without curriculum).
+            'difficulty': s['difficulty'],
         }
         # One column per reward term, e.g. r_progress, r_roughness, r_terminal.
         row.update({f'r_{k}': v for k, v in totals.items()})
@@ -167,6 +174,40 @@ class EpisodeCsv(BaseCallback):
     def _on_training_end(self):
         if self.file is not None:
             self.file.close()
+
+
+# A training callback for the curriculum: it sets the env's difficulty at the start, counts
+# each finished episode's outcome, and raises the difficulty one level when the rule in
+# CurriculumLevels says so.
+class Curriculum(BaseCallback):
+    """Moves the GIVEN-frame error difficulty up through the curriculum levels."""
+
+    def __init__(self, levels):
+        super().__init__()
+        self.levels = levels
+        self.episodes = 0
+
+    # The library resets the env for the first episode BEFORE this is called, so main() sets
+    # the starting difficulty on the env before training; this only reports it.
+    def _on_training_start(self):
+        print(f'[curriculum] start at difficulty {self.levels.difficulty}', flush=True)
+
+    # Called after every step. Only steps that end an episode carry 'episode_summary'.
+    # Note: the library resets the env right after the step that ends an episode, before this
+    # callback runs, so the episode after a level change still uses the old difficulty; the
+    # CSV's difficulty column records what each episode really used.
+    def _on_step(self):
+        for info in self.locals['infos']:
+            s = info.get('episode_summary')
+            if s is None:
+                continue
+            self.episodes += 1
+            old = self.levels.difficulty
+            if self.levels.record(s['termination'] == 'success'):
+                self.training_env.env_method('set_difficulty', self.levels.difficulty)
+                print(f'[curriculum] difficulty {old} -> {self.levels.difficulty} after '
+                      f'episode {self.episodes}, step {self.num_timesteps}', flush=True)
+        return True
 
 
 # A training callback that prints how long each block of 1000 steps took in real time,
@@ -207,6 +248,11 @@ def main():
     # The insertion environment on the chosen body, and a SAC agent with library defaults
     # apart from the discount factor and the seed.
     env = InsertionEnv(body=args.body, models_dir=args.models_dir)
+    # With the curriculum, the env starts at the first level before the first reset. Without
+    # it, the env keeps its default difficulty of 1.0 (the full GIVEN-frame error ranges).
+    levels = CurriculumLevels() if args.curriculum else None
+    if levels is not None:
+        env.set_difficulty(levels.difficulty)
     model = SAC('MlpPolicy', env, gamma=SAC_GAMMA, seed=args.seed,
                 tensorboard_log=os.path.join(out_dir, 'tb'), verbose=0)
     # Checks that SAC really uses the discount the reward was designed for.
@@ -234,19 +280,26 @@ def main():
                       gymnasium=gymnasium.__version__),
         git=dict(portable_force_skill=git_state(REPO_DIR),
                  body=git_state(body_repo_path(args.body))),
+        # The curriculum rule in use, or only enabled=False when it is off.
+        curriculum=(dict(enabled=True, levels=list(levels.levels), window=levels.window,
+                         promote_at=levels.promote_at, start_level=levels.difficulty)
+                    if levels is not None else dict(enabled=False)),
     )
     # Written before training starts, so it exists even if training crashes.
     with open(os.path.join(out_dir, 'config.json'), 'w') as f:
         json.dump(config, f, indent=2)
 
-    # The three callbacks that run during training: periodic model checkpoints, the
-    # per-episode CSV, and the speed printout.
-    callbacks = CallbackList([
+    # The callbacks that run during training: periodic model checkpoints, the per-episode CSV,
+    # the speed printout, and the curriculum when it is on.
+    callback_list = [
         CheckpointCallback(save_freq=args.checkpoint_every,
                            save_path=os.path.join(out_dir, 'checkpoints'), name_prefix='sac'),
         EpisodeCsv(os.path.join(out_dir, 'episodes.csv')),
         WallClock(),
-    ])
+    ]
+    if levels is not None:
+        callback_list.append(Curriculum(levels))
+    callbacks = CallbackList(callback_list)
     # Train, then save the final model. The environment is closed even if training fails
     # or is interrupted.
     try:

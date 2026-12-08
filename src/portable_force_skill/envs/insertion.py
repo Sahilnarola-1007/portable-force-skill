@@ -123,13 +123,17 @@ class InsertionEnv(gym.Env):
 
         pos_err_m, yaw_err_deg, tilt_err_deg: GIVEN-frame error ranges, +-, uniform.
         pos_err_m in TRUE x and y; yaw_err_deg about z; tilt_err_deg about x and about y,
-        each drawn independently.
+        each drawn independently. Each range is multiplied by the difficulty (see
+        set_difficulty), which is 1.0 unless changed, so by default the ranges are as given.
         """
         super().__init__()
         self.body = make_body(body, models_dir=models_dir, work_dir=work_dir)
         self.pos_err_m = float(pos_err_m)
         self.yaw_err_deg = float(yaw_err_deg)
         self.tilt_err_deg = float(tilt_err_deg)
+        # Scale of the GIVEN-frame error, 0 (none) .. 1 (full ranges). Only a curriculum
+        # changes it; nothing else in the episode draw depends on it.
+        self.difficulty = 1.0
         self.episode_cycles = int(round(episode_s / self.body.dt_s))
 
         self.action_space = spaces.Box(-1.0, 1.0, shape=(C.ACTION_DIM,), dtype=np.float32)
@@ -137,10 +141,23 @@ class InsertionEnv(gym.Env):
 
     # ── episode set-up ──────────────────────────────────────────────────────
 
+    def set_difficulty(self, d):
+        """Scale of the GIVEN-frame error draws, 0 (none) .. 1 (full ranges); used from the
+        next reset. A method rather than a plain attribute, so a training library can call it
+        through its vectorised-env wrapper."""
+        d = float(d)
+        if not (math.isfinite(d) and 0.0 <= d <= 1.0):
+            raise ValueError(f'insertion_env: difficulty {d} is not in [0, 1]')
+        self.difficulty = d
+
     def _draw(self, options):
         """Every random number of the task's episode draw, in a fixed order, then the overrides."""
         rng = self.np_random
         o = dict(options or {})
+        # The GIVEN-frame error draws below are drawn at full range and then multiplied by d:
+        # the same as drawing from the range times d, and it keeps every draw in the same
+        # order, so a seed gives the same plug, start pose and gains at every difficulty.
+        d = self.difficulty
         plug_type = PLUG_TYPES[rng.integers(len(PLUG_TYPES))]
         plug_type = o.get('plug_type', plug_type)
         plug = sample_plug(rng, plug_type, nominal=bool(o.get('nominal_plug', False)))
@@ -151,11 +168,13 @@ class InsertionEnv(gym.Env):
             start_xy_m=rng.uniform(-START_XY_M, START_XY_M, 2),
             start_yaw_rad=math.radians(rng.uniform(-START_YAW_DEG, START_YAW_DEG)),
             start_tilt_rad=np.radians(rng.uniform(-START_TILT_DEG, START_TILT_DEG, 2)),
-            frame_pos_err_m=rng.uniform(-self.pos_err_m, self.pos_err_m, 2),
-            frame_yaw_err_rad=math.radians(rng.uniform(-self.yaw_err_deg, self.yaw_err_deg)),
-            frame_tilt_err_rad=np.radians(rng.uniform(-self.tilt_err_deg, self.tilt_err_deg, 2)),
+            frame_pos_err_m=d * rng.uniform(-self.pos_err_m, self.pos_err_m, 2),
+            frame_yaw_err_rad=d * math.radians(rng.uniform(-self.yaw_err_deg, self.yaw_err_deg)),
+            frame_tilt_err_rad=d * np.radians(rng.uniform(-self.tilt_err_deg, self.tilt_err_deg,
+                                                          2)),
             tool_offset_error_m=float(rng.uniform(-TOOL_OFFSET_ERR_M, TOOL_OFFSET_ERR_M)),
             true_shift_xy_m=np.zeros(2),
+            difficulty=d,
         )
         for key in ('clearance_m', 'start_height_m', 'tool_offset_error_m'):
             if key in o:
@@ -355,7 +374,7 @@ class InsertionEnv(gym.Env):
             peak_f_n_N=self.peak_f_n, peak_F_N=self.peak_F, length_steps=self.steps,
             length_s=self.k * self.body.dt_s, seated_disagree_steps=self.disagree,
             max_phase=self.max_phase, final_lateral_mm=self.final_lateral_m * 1e3,
-            final_fn_N=self.final_f_n,
+            final_fn_N=self.final_f_n, difficulty=self.ep['difficulty'],
             reward_totals=dict(self.term_totals),
             interventions=self.body.interventions())
 

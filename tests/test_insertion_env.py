@@ -1,5 +1,5 @@
 """InsertionEnv: observation contract, scripted seating, a missed socket, the off-axis abort,
-gymnasium's checker.
+the difficulty scale on the GIVEN-frame error, gymnasium's checker.
 
 See test_insertion_env.md for what each test proves and what it does not.
 """
@@ -140,6 +140,83 @@ def test_lateral_drift_aborts_off_axis(env):
     assert s['termination'] == 'off_axis'
     # Past the limit, by at most one step's travel (the step runs to its end).
     assert OFF_AXIS_ABORT_M * 1e3 < s['final_lateral_mm'] < OFF_AXIS_ABORT_M * 1e3 + 5.0
+
+
+DIFFICULTY_SEEDS = range(20)
+FRAME_KEYS = ('frame_pos_err_m', 'frame_yaw_err_rad', 'frame_tilt_err_rad')
+# Draws the difficulty must leave unchanged.
+OTHER_KEYS = ('clearance_m', 'start_height_m', 'start_xy_m', 'start_yaw_rad', 'start_tilt_rad',
+              'tool_offset_error_m')
+
+
+def test_difficulty_zero_removes_frame_error(env):
+    env.set_difficulty(0.0)
+    for seed in DIFFICULTY_SEEDS:
+        env.reset(seed=seed)
+        for key in FRAME_KEYS:
+            assert np.all(np.asarray(env.ep[key]) == 0.0), (seed, key)
+        # With no error, the GIVEN frame is exactly the TRUE socket pose.
+        assert np.array_equal(env.o_given, env.o_true), seed
+        assert np.array_equal(env.R_given, env.R_true), seed
+        assert env.ep['difficulty'] == 0.0
+
+
+def _draws(env, seed, d=None):
+    """The episode draw and the body's kp for one seed, at difficulty d (None = default)."""
+    if d is not None:
+        env.set_difficulty(d)
+    env.reset(seed=seed)
+    return dict(env.ep), env.body.kp
+
+
+def test_difficulty_scales_only_frame_error(env):
+    pos_max = env.pos_err_m
+    yaw_max = np.radians(env.yaw_err_deg)
+    tilt_max = np.radians(env.tilt_err_deg)
+    for seed in DIFFICULTY_SEEDS:
+        default, kp_default = _draws(env, seed)          # the env's default, d = 1.0
+        full, kp_full = _draws(env, seed, 1.0)
+        half, kp_half = _draws(env, seed, 0.5)
+        env.set_difficulty(1.0)
+        # The default is d = 1: the same draw as setting 1.0 explicitly.
+        for key in FRAME_KEYS + OTHER_KEYS:
+            assert np.array_equal(default[key], full[key]), (seed, key)
+        # d = 1 stays inside the full ranges.
+        assert np.all(np.abs(full['frame_pos_err_m']) <= pos_max)
+        assert abs(full['frame_yaw_err_rad']) <= yaw_max
+        assert np.all(np.abs(full['frame_tilt_err_rad']) <= tilt_max)
+        # d = 0.5 halves every frame error exactly ...
+        for key in FRAME_KEYS:
+            assert np.array_equal(np.asarray(half[key]), 0.5 * np.asarray(full[key])), (seed, key)
+        # ... and changes nothing else.
+        assert half['plug'] == full['plug'], seed
+        for key in OTHER_KEYS:
+            assert np.array_equal(half[key], full[key]), (seed, key)
+        assert kp_default == kp_full == kp_half, seed
+
+
+def test_difficulty_in_summary():
+    # A 0.1 s episode limit ends the episode (truncated) after a few steps.
+    e = InsertionEnv(body=BODY, models_dir=MODELS_DIR, episode_s=0.1)
+    try:
+        e.set_difficulty(0.25)
+        e.reset(seed=0)
+        a = np.zeros(6, dtype=np.float32)
+        while True:
+            _, _, terminated, truncated, info = e.step(a)
+            if terminated or truncated:
+                break
+        assert info['episode_summary']['difficulty'] == 0.25
+    finally:
+        e.close()
+
+
+def test_set_difficulty_rejects_out_of_range(env):
+    for bad in (-0.1, 1.1, float('nan')):
+        with pytest.raises(ValueError):
+            env.set_difficulty(bad)
+    # A rejected value leaves the difficulty unchanged.
+    assert env.difficulty == 1.0
 
 
 def test_gymnasium_check_env(env):
