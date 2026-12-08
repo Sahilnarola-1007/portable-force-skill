@@ -29,12 +29,17 @@ offset, yaw or tilt, GIVEN frame = TRUE frame, believed tool offset = true, refl
 **Policy.** f_des 14 N until the OBSERVED depth (observation element `POS` z, index 20, the believed tip's
 GIVEN z) reaches seat − 3 mm, then 5 N for the rest of the episode. All motion channels 0.
 
-**Pass.** The episode terminates with reason `success` (TRUE depth ≥ seat − 1 mm held 0.2 s)
-within 30 s. The printed line (`pytest -s`) gives the seat time, peak |F|, peak f_n and the
-per-term reward totals.
+**Pass.** The episode terminates with reason `success` within 30 s. Success needs three
+conditions together on every cycle of a 0.2 s hold: TRUE depth ≥ seat − 1 mm, TRUE lateral
+distance of the tip from the socket axis ≤ 2 mm, and f_n ≥ 2 N (pressing). The episode
+summary's final lateral distance must be ≤ 2 mm and its final f_n ≥ 2 N. The printed lines
+(`pytest -s`) give the seat time, peak |F|, peak f_n, final lateral distance, final f_n,
+highest phase and the per-term reward totals.
 
-**Does not prove.** Anything about contact handling: at 1.5 mm clearance and an aligned start
-the prongs drop in without touching, so success is reached before the plug body meets the face.
+**Does not prove.** Anything about contact handling on the way in: at 1.5 mm clearance and an
+aligned start the prongs drop in without touching the hole walls. The only contact is the plug
+body meeting the socket face at the end, which is what makes f_n reach 2 N; the true depth is
+then the seat depth itself.
 
 ## 3. `test_scripted_policy_misses_shifted_socket` (one case per plug type)
 
@@ -59,7 +64,23 @@ seats. Past the hole radius the same rim contact pushes the nose away.
 **Pass.** The episode ends with any reason other than `success`. The printed line gives the
 shift used.
 
-## 4. `test_gymnasium_check_env`
+## 4. `test_lateral_drift_aborts_off_axis`
+
+**Goal.** A tip that moves too far sideways from the socket axis ends the episode with reason
+`off_axis`, so a policy cannot reach depth beside the socket block instead of in it.
+
+**Setup.** As test 2 with the nema3 plug, but f_des 0 (no descent) and vx at full scale
+(0.03 m/s) along GIVEN x, which equals TRUE x since there is no frame error.
+
+**Pass.** The episode terminates (not truncates) with reason `off_axis`, and the final lateral
+distance is above 20 mm and below 25 mm. The check runs over every cycle of a policy step, but
+the step runs to its end, so the tip can pass the limit by up to one step's travel. The printed
+line gives the step count and the final lateral distance.
+
+**Does not prove.** That the abort fires before the tip reaches below the face plane; it is a
+distance limit, not a depth limit.
+
+## 5. `test_gymnasium_check_env`
 
 **Goal.** gymnasium's own checker accepts the env: spaces, reset/step signatures and return
 types, and reset determinism under a seed. The render check is skipped (no render modes). The

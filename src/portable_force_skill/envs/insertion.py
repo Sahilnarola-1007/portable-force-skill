@@ -11,6 +11,10 @@ Two kinds of quantity, kept apart on purpose:
   true       the TRUE tool_tip in the TRUE socket frame, from the body's privileged records,
              used only for the reward and the success criterion. Never observed.
 
+Success needs three things on every cycle of a 0.2 s hold: the TRUE depth reaches the seat,
+the plug axis is over the socket axis (TRUE lateral distance), and the plug presses on the
+socket (f_n). An episode also ends if the tip wanders too far sideways from the socket axis.
+
 Frames. BASE = the body's world frame. Socket frames have their origin at the centre of the
 socket face, +z INTO the socket. TRUE = where the socket is; GIVEN = where the body is told it
 is (TRUE plus a pose error); GIVEN is the task frame. Units: metres, radians, newtons, seconds.
@@ -36,10 +40,14 @@ START_TILT_DEG = 2.0              # tool about TRUE x and about TRUE y, each +-
 TOOL_OFFSET_ERR_M = 0.001         # believed minus true tool offset, +-
 EPISODE_S = 30.0
 
-# Success and aborts.
-SEAT_TOL_M = 0.001                # TRUE depth >= seat - this ...
+# Success and aborts. Success = all three success conditions (depth, lateral, force) true
+# together on SEAT_HOLD_CYCLES consecutive cycles.
+SEAT_TOL_M = 0.001                # TRUE depth >= seat - this, and ...
+SUCCESS_LATERAL_M = 0.002         # ... TRUE tool_tip within this of the TRUE socket axis, and ...
+SUCCESS_FN_MIN_N = 2.0            # ... f_n (GIVEN +z, positive = pressing) at least this ...
 SEAT_HOLD_CYCLES = 200            # ... for this many consecutive cycles (0.2 s)
 OVERLAP_ABORT_M = 0.0002          # plug-socket penetration that means the solver broke down
+OFF_AXIS_ABORT_M = 0.020          # TRUE lateral distance beyond this ends the episode
 
 # Reward v0, per policy step. GAMMA must equal the learner's discount: potential-based
 # shaping only leaves the optimal policy unchanged when the two agree.
@@ -58,10 +66,27 @@ PHI_SCALE = np.array([0.05, 0.05, 0.10])   # [m] x, y, (seat - depth)
 REWARD_SCALE_F = 20.0             # [N]
 REWARD_SCALE_TAU = 2.0            # [N.m]
 
-TERMINATIONS = ('success', 'overload', 'hold', 'gap', 'nan', 'overlap')
+TERMINATIONS = ('success', 'overload', 'hold', 'gap', 'nan', 'overlap', 'off_axis')
 
 _CONTACT = C.PHASES.index('CONTACT')
 _SEATED = C.PHASES.index('SEATED')
+
+
+def seat_condition(tip_true, f_n, seat):
+    """True when one control cycle meets all three success conditions.
+
+    tip_true: TRUE tool_tip in the TRUE socket frame [m]. f_n [N]: force along GIVEN +z,
+    positive = pressing, the same value the controller uses. seat: seat depth [m].
+    """
+    x, y, depth = tip_true
+    # Lateral distance between the plug axis and the socket axis. tool_tip sits at x = y = 0
+    # of the plug frame, and the socket origin is the centre of the socket face (not the
+    # centre of its hole pattern). Every hole is cut at its prong's (x, y), so the two
+    # centres line up exactly when the plug is seated, for every plug type.
+    lateral = math.hypot(x, y)
+    # Deep enough, over the socket axis, and pressing. A NaN f_n fails the last test.
+    return (depth >= seat - SEAT_TOL_M and lateral <= SUCCESS_LATERAL_M
+            and f_n >= SUCCESS_FN_MIN_N)
 
 
 def _rot(axis, a):
@@ -97,7 +122,7 @@ class InsertionEnv(gym.Env):
         """body: a name in bodies.BODIES; models_dir and work_dir go to its backend.
 
         pos_err_m, yaw_err_deg, tilt_err_deg: GIVEN-frame error ranges, +-, uniform.
-        pos_err_m in GIVEN x and y; yaw_err_deg about z; tilt_err_deg about x and about y,
+        pos_err_m in TRUE x and y; yaw_err_deg about z; tilt_err_deg about x and about y,
         each drawn independently.
         """
         super().__init__()
@@ -193,6 +218,10 @@ class InsertionEnv(gym.Env):
         self.disagree = 0
         self.term_totals = {}
         rec = res.cycles[-1]
+        # Episode-summary values, started from the reset record and updated every step.
+        self.max_phase = int(rec.phase)
+        self.final_lateral_m = self._lateral(rec.tip_base)
+        self.final_f_n = rec.f_n
         self.phi_prev = self._phi(rec.tip_base)
         obs = C.normalize(res.obs)
         return obs, self._step_info(self._true_depth(rec.tip_base), rec.believed_depth_m,
@@ -207,6 +236,11 @@ class InsertionEnv(gym.Env):
     def _true_depth(self, tip_base):
         return float(self._true_tip(tip_base)[2])
 
+    def _lateral(self, tip_base):
+        """TRUE distance [m] of tool_tip from the TRUE socket axis, in the socket's x-y plane."""
+        x, y, _ = self._true_tip(tip_base)
+        return math.hypot(x, y)
+
     def _phi(self, tip_base):
         x, y, depth = self._true_tip(tip_base)
         return -float(np.linalg.norm([x / PHI_SCALE[0], y / PHI_SCALE[1],
@@ -217,9 +251,13 @@ class InsertionEnv(gym.Env):
                     phase=int(phase), termination=reason)
 
     def _seat_check(self, rec):
-        """Per-cycle success check, run by the body on every cycle."""
-        true_depth = self._true_depth(rec.tip_base)
-        self.seat_run = self.seat_run + 1 if true_depth >= self.seat - SEAT_TOL_M else 0
+        """Per-cycle success check, run by the body on every cycle.
+
+        Counts consecutive cycles that meet all three success conditions; any cycle that
+        misses one of them starts the count again from zero.
+        """
+        ok = seat_condition(self._true_tip(rec.tip_base), rec.f_n, self.seat)
+        self.seat_run = self.seat_run + 1 if ok else 0
         return self.seat_run >= SEAT_HOLD_CYCLES
 
     # ── policy step ─────────────────────────────────────────────────────────
@@ -235,7 +273,10 @@ class InsertionEnv(gym.Env):
         peak_F = 0.0
         jam_f_sum = 0.0
         jam_tau_sum = 0.0
+        max_lat = 0.0                    # largest TRUE lateral distance in this step [m]
         for rec in res.cycles:
+            max_lat = max(max_lat, self._lateral(rec.tip_base))
+            self.max_phase = max(self.max_phase, int(rec.phase))
             w = rec.wrench_tool
             self.k += 1
             n += 1
@@ -249,6 +290,14 @@ class InsertionEnv(gym.Env):
         last = res.cycles[-1]
         true_depth = self._true_depth(last.tip_base)
         believed_depth = last.believed_depth_m
+        self.final_lateral_m = self._lateral(last.tip_base)
+        self.final_f_n = last.f_n
+
+        # Off-axis abort: the tip went too far sideways from the socket axis on some cycle of
+        # this step. The body cannot stop part-way through a step for it, so the step runs to
+        # its end first. A body abort or a success on this step takes precedence.
+        if reason is None and max_lat > OFF_AXIS_ABORT_M:
+            reason = 'off_axis'
 
         self.steps += 1
         self.sum_f_des += f_des
@@ -305,6 +354,8 @@ class InsertionEnv(gym.Env):
             seat_m=self.seat, mean_f_des_N=self.sum_f_des / self.steps,
             peak_f_n_N=self.peak_f_n, peak_F_N=self.peak_F, length_steps=self.steps,
             length_s=self.k * self.body.dt_s, seated_disagree_steps=self.disagree,
+            max_phase=self.max_phase, final_lateral_mm=self.final_lateral_m * 1e3,
+            final_fn_N=self.final_f_n,
             reward_totals=dict(self.term_totals),
             interventions=self.body.interventions())
 

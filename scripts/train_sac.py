@@ -130,6 +130,12 @@ class EpisodeCsv(BaseCallback):
             'length_steps': s['length_steps'],
             'length_s': s['length_s'],
             'mean_f_des_N': s['mean_f_des_N'],
+            # Highest phase reached (0 APPROACH, 1 CONTACT, 2 INSERT, 3 SEATED).
+            'max_phase': s['max_phase'],
+            # Where the episode ended: TRUE distance of the tip from the socket axis [mm],
+            # and the force along the contact normal [N], positive = pressing.
+            'final_lateral_mm': s['final_lateral_mm'],
+            'final_fn_N': s['final_fn_N'],
         }
         # One column per reward term, e.g. r_progress, r_roughness, r_terminal.
         row.update({f'r_{k}': v for k, v in totals.items()})

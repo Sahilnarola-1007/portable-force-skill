@@ -1,4 +1,5 @@
-"""InsertionEnv: observation contract, scripted seating, a missed socket, gymnasium's checker.
+"""InsertionEnv: observation contract, scripted seating, a missed socket, the off-axis abort,
+gymnasium's checker.
 
 See test_insertion_env.md for what each test proves and what it does not.
 """
@@ -12,7 +13,8 @@ from gymnasium.utils.env_checker import check_env
 from portable_force_skill import contract as C
 from portable_force_skill.bodies import available
 from portable_force_skill.contract import F_DES_MAX, POS_SCALE
-from portable_force_skill.envs.insertion import InsertionEnv
+from portable_force_skill.envs.insertion import (OFF_AXIS_ABORT_M, SUCCESS_FN_MIN_N,
+                                                  SUCCESS_LATERAL_M, InsertionEnv)
 from portable_force_skill.tasks.plug_socket import PLUG_TYPES, nominal_plug
 
 BODY = 'kinova_gen3_7dof'
@@ -96,9 +98,14 @@ def test_scripted_policy_seats(env, plug_type):
           f"{s['peak_F_N']:.3f} N, peak f_n {s['peak_f_n_N']:.3f} N, true depth "
           f"{s['true_depth_m']*1e3:.3f} mm of seat {s['seat_m']*1e3:.3f} mm, seated disagree "
           f"{s['seated_disagree_steps']}, interventions {s['interventions']}")
+    print(f"[{plug_type}] final lateral {s['final_lateral_mm']:.3f} mm, final f_n "
+          f"{s['final_fn_N']:.3f} N, max phase {s['max_phase']}")
     print(f"[{plug_type}] reward totals {s['reward_totals']}")
     assert s['termination'] == 'success'
     assert s['length_s'] <= 30.0
+    # The success rule's lateral and force conditions, seen in the summary.
+    assert s['final_lateral_mm'] <= SUCCESS_LATERAL_M * 1e3
+    assert s['final_fn_N'] >= SUCCESS_FN_MIN_N
 
 
 @pytest.mark.parametrize('plug_type', PLUG_TYPES)
@@ -109,6 +116,30 @@ def test_scripted_policy_misses_shifted_socket(env, plug_type):
           f"{s['length_s']:.3f} s, true depth {s['true_depth_m']*1e3:.3f} mm, peak |F| "
           f"{s['peak_F_N']:.3f} N")
     assert s['termination'] != 'success'
+
+
+def test_lateral_drift_aborts_off_axis(env):
+    # No error anywhere, f_des 0 so the tool does not descend, and full +x speed along GIVEN x
+    # (= TRUE x here). The tip drifts sideways until it passes OFF_AXIS_ABORT_M.
+    obs, _ = env.reset(seed=3, options={
+        'plug_type': 'nema3', 'nominal_plug': True, 'clearance_m': SCRIPT_CLEARANCE_M,
+        'kp': SCRIPT_KP, 'start_height_m': SCRIPT_START_HEIGHT_M, 'aligned': True,
+        'frame_error': False, 'tool_offset_error_m': 0.0})
+    a = np.zeros(6, dtype=np.float32)
+    a[0] = -1.0                       # f_des = 0 N
+    a[1] = 1.0                        # vx at full scale
+    while True:
+        obs, _, terminated, truncated, info = env.step(a)
+        if terminated or truncated:
+            s = info['episode_summary']
+            break
+    print(f"\n{s['termination']} after {s['length_steps']} steps ({s['length_s']:.3f} s), "
+          f"final lateral {s['final_lateral_mm']:.3f} mm, true depth "
+          f"{s['true_depth_m']*1e3:.3f} mm")
+    assert terminated and not truncated
+    assert s['termination'] == 'off_axis'
+    # Past the limit, by at most one step's travel (the step runs to its end).
+    assert OFF_AXIS_ABORT_M * 1e3 < s['final_lateral_mm'] < OFF_AXIS_ABORT_M * 1e3 + 5.0
 
 
 def test_gymnasium_check_env(env):
