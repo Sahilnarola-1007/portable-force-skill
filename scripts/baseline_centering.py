@@ -46,7 +46,7 @@ REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 K = 5.0
 # Constant force command [N]. Before contact the descent speed is kp * f_des, so 8 N gives
 # 2.4-8 mm/s over the drawn kp range: the 30-40 mm descent fits well inside the 30 s limit.
-# Once seated, 8 N is well above the 2 N success threshold and below the 15 N peak penalty.
+# Once seated, 8 N is well above the 2 N success threshold and below the 25 N peak penalty.
 F_DES = 8.0
 
 # Bins of the GIVEN-frame position error magnitude [mm] for the success-rate printout.
@@ -114,6 +114,8 @@ def run_episode(env, seed, options):
         'plug_type': s['plug_type'],
         'clearance_mm': s['clearance_m'] * 1e3,
         'kp': s['kp'],
+        # Joint servo time constant this episode was played with [s].
+        'servo_tau_s': s['servo_tau_s'],
         'termination': s['termination'],
         'success': int(s['termination'] == 'success'),
         'max_phase': s['max_phase'],

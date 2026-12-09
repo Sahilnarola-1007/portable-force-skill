@@ -132,6 +132,8 @@ class EpisodeCsv(BaseCallback):
             'plug_type': s['plug_type'],
             'clearance_m': s['clearance_m'],
             'kp': s['kp'],
+            # Joint servo time constant this episode was played with [s].
+            'servo_tau_s': s['servo_tau_s'],
             'length_steps': s['length_steps'],
             'length_s': s['length_s'],
             'mean_f_des_N': s['mean_f_des_N'],

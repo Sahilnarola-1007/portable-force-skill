@@ -24,8 +24,8 @@ WRENCH_SPACING_S = 0.011    # between the stacked wrench samples; the newest end
 ACTION_DIM = 6
 ACTION_NAMES = ('f_des', 'vx', 'vy', 'wx', 'wy', 'wz')
 # [N] a[0] = -1..1 -> f_des 0..F_DES_MAX along TASK +z. Gen3: 1 N below its safety filter's
-# 15 N force cap, so a full command is never clipped there.
-F_DES_MAX = 14.0
+# 21 N force cap, so a full command is never clipped there.
+F_DES_MAX = 20.0
 # [m/s] vx, vy. Not a body bound; fixed v0 value, inside the Gen3 tangential speed cap
 # (0.15 m/s).
 V_TAN_MAX = 0.03

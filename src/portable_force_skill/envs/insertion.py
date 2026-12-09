@@ -55,7 +55,7 @@ GAMMA = 0.99
 W_PROGRESS = 5.0
 W_FORCE = 1.0
 W_PEAK = 2.0
-PEAK_FREE_N = 15.0                # |F| above this is penalised
+PEAK_FREE_N = 25.0               # |F| above this is penalised
 W_JAM_F = 0.5
 W_JAM_TAU = 0.5
 W_ROUGH = 0.05
@@ -107,6 +107,8 @@ class InsertionEnv(gym.Env):
       nominal_plug     True: mid-range dimensions instead of random ones
       clearance_m      hole minus prong size, per axis [m]
       kp               the body's reflex P gain [m/s per N]
+      servo_tau_s      the body's joint servo time constant [s]: how far each joint lags
+                       behind its command per unit joint speed
       start_height_m   tip above the TRUE face [m]
       aligned          True: no start x/y offset, yaw or tilt
       frame_error      False: GIVEN = the unshifted socket pose
@@ -189,8 +191,9 @@ class InsertionEnv(gym.Env):
             ep['frame_tilt_err_rad'] = np.zeros(2)
         if 'true_shift_xy_m' in o:
             ep['true_shift_xy_m'] = np.asarray(o['true_shift_xy_m'], dtype=float)
-        unknown = set(o) - {'plug_type', 'nominal_plug', 'clearance_m', 'kp', 'start_height_m',
-                            'aligned', 'frame_error', 'tool_offset_error_m', 'true_shift_xy_m'}
+        unknown = set(o) - {'plug_type', 'nominal_plug', 'clearance_m', 'kp', 'servo_tau_s',
+                            'start_height_m', 'aligned', 'frame_error', 'tool_offset_error_m',
+                            'true_shift_xy_m'}
         if unknown:
             raise ValueError(f'insertion_env: unknown reset options {sorted(unknown)}')
         return ep
@@ -219,10 +222,14 @@ class InsertionEnv(gym.Env):
         self.R_given = R0 @ R_err
         self.o_given = o0 + R0 @ np.array([ex, ey, 0.0])
 
+        # The reflex gain and the servo time constant are drawn by the body, not here. If the
+        # caller gave either one as a reset option, pass it on so the body uses it instead of
+        # its own draw; None means "use the draw".
         kp_gain = (options or {}).get('kp')
+        servo_tau_s = (options or {}).get('servo_tau_s')
         res = self.body.reset(obj, (self.o_true, self.R_true), (self.o_given, self.R_given),
                               ep['tool_offset_error_m'], OVERLAP_ABORT_M, self.np_random,
-                              kp_gain=kp_gain)
+                              kp_gain=kp_gain, servo_tau_s=servo_tau_s)
 
         self.ep = ep
         self.plug = plug
@@ -367,6 +374,7 @@ class InsertionEnv(gym.Env):
     def _episode_summary(self, reason, true_depth, believed_depth):
         return dict(
             plug_type=self.plug.plug_type, clearance_m=self.ep['clearance_m'], kp=self.body.kp,
+            servo_tau_s=self.body.servo_tau_s,
             tool_offset_true_m=self.body.tool_offset_true,
             tool_offset_believed_m=self.body.tool_offset_believed,
             termination=reason, true_depth_m=true_depth, believed_depth_m=believed_depth,
