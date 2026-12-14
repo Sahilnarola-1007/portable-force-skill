@@ -5,11 +5,19 @@ observation is already normalised by the fixed scales in contract.py, and a runn
 normaliser would make the policy depend on the statistics of the body it was trained on.
 
 Outputs, all in --out-dir (default ~/kinova_learning/runs/train/<timestamp>):
-  config.json       arguments, SAC hyperparameters, package versions, git SHAs of both repos
-  episodes.csv      one row per finished episode
+  config.json       arguments, SAC hyperparameters, package versions, git SHAs of both repos,
+                    and the demonstration statistics when --demo-steps is used
+  episodes.csv      one row per finished training episode
+  force_traces/     ep<N>.npz, a per-cycle force trace of up to FORCE_TRACE_MAX training
+                    episodes that ended in 'overload' or 'lateral' or had a peak |F| above
+                    FORCE_TRACE_PEAK_N; N is the episode column of episodes.csv
   tb/               TensorBoard logs
   checkpoints/      a model every --checkpoint-every environment steps
   final_model.zip   the model after --steps environment steps
+
+--demo-steps N fills the replay buffer, before training starts, with at least N transitions
+of the scripted centering policy (scripts/baseline_centering.py) at difficulty 0. These
+episodes are not in episodes.csv and do not count toward --steps or the curriculum.
 
 Run with the venv that carries the training stack and the Kinova body on the path:
   PYTHONPATH=src:$KA/install/kinova_py/lib/python3.12/site-packages \\
@@ -18,6 +26,7 @@ Run with the venv that carries the training stack and the Kinova body on the pat
 
 # Standard-library modules: command-line parsing, file output, timing and running git.
 import argparse
+import collections
 import csv
 import datetime
 import json
@@ -42,6 +51,11 @@ from portable_force_skill.bodies import BODIES
 from portable_force_skill.curriculum import CurriculumLevels
 from portable_force_skill.envs.insertion import GAMMA, InsertionEnv
 
+# The scripted centering policy used for the demonstrations. It lives beside this script in
+# scripts/, which Python puts first on the import path when this file is run; importing it
+# does not run its main().
+from baseline_centering import centering_action
+
 # The root folder of this repository (one level above scripts/). Used to record its git state.
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -50,6 +64,15 @@ REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SAC_GAMMA = 0.99
 # Stop at once if the two discount factors ever drift apart.
 assert SAC_GAMMA == GAMMA, f'SAC gamma {SAC_GAMMA} != reward-shaping GAMMA {GAMMA}'
+
+# Force traces: save the per-cycle trace of at most this many training episodes ...
+FORCE_TRACE_MAX = 20
+# ... that ended in one of these terminations, or whose peak |F| went above FORCE_TRACE_PEAK_N.
+FORCE_TRACE_TERMINATIONS = ('overload', 'lateral')
+FORCE_TRACE_PEAK_N = 40.0
+
+# Demonstration episodes use seeds from here upward, far from the seeds training starts at.
+DEMO_SEED_START = 10000
 
 
 # Reads the command-line options. The program description is the first line of the
@@ -76,6 +99,10 @@ def parse_args():
     # portable_force_skill/curriculum.py). Off: the full error ranges from the first episode.
     p.add_argument('--curriculum', action='store_true',
                    help='curriculum on the GIVEN-frame error')
+    # Fill the replay buffer with scripted centering episodes before training (0 = none).
+    p.add_argument('--demo-steps', type=int, default=0,
+                   help='at least this many demonstration transitions in the replay buffer '
+                        'before training; the episode that reaches it is played to its end')
     return p.parse_args()
 
 
@@ -143,6 +170,11 @@ class EpisodeCsv(BaseCallback):
             # and the force along the contact normal [N], positive = pressing.
             'final_lateral_mm': s['final_lateral_mm'],
             'final_fn_N': s['final_fn_N'],
+            # Largest forces over the episode [N]: |F| (TOOL frame), f_n (along GIVEN +z,
+            # positive = pressing) and the sideways force ||Fx, Fy|| (TOOL frame).
+            'peak_F_N': s['peak_F_N'],
+            'peak_f_n_N': s['peak_f_n_N'],
+            'peak_F_lat_N': s['peak_F_lat_N'],
             # Scale of the GIVEN-frame error this episode was played at (1.0 without curriculum).
             'difficulty': s['difficulty'],
         }
@@ -176,6 +208,51 @@ class EpisodeCsv(BaseCallback):
     def _on_training_end(self):
         if self.file is not None:
             self.file.close()
+
+
+# A training callback that saves the per-cycle force trace of the first FORCE_TRACE_MAX
+# training episodes with a large force. main() turns the env's trace on before training; the
+# env then puts each finished episode's trace in info['force_trace'], and this callback keeps
+# only the ones that qualify. Once it has saved enough, it turns the trace off, so the rest of
+# training stores nothing per cycle.
+class ForceTraces(BaseCallback):
+    """Writes force_traces/ep<N>.npz for the first episodes that overload or peak high."""
+
+    def __init__(self, out_dir, dt_s):
+        super().__init__()
+        self.out_dir = out_dir
+        self.dt_s = dt_s                 # control cycle period [s], saved with each trace
+        self.episodes = 0                # counted exactly as EpisodeCsv counts them
+        self.saved = 0
+
+    def _on_step(self):
+        for info in self.locals['infos']:
+            s = info.get('episode_summary')
+            if s is None:
+                continue
+            trace = info.get('force_trace')
+            # Episode number as in the episode column of episodes.csv.
+            ep = self.episodes
+            self.episodes += 1
+            if trace is None or self.saved >= FORCE_TRACE_MAX:
+                continue
+            if not (s['termination'] in FORCE_TRACE_TERMINATIONS
+                    or s['peak_F_N'] > FORCE_TRACE_PEAK_N):
+                continue
+            os.makedirs(self.out_dir, exist_ok=True)
+            # The per-cycle arrays, plus the summary values needed to read them on their own.
+            np.savez_compressed(
+                os.path.join(self.out_dir, f'ep{ep}.npz'), **trace,
+                episode=ep, timesteps=self.num_timesteps, termination=s['termination'],
+                plug_type=s['plug_type'], peak_F_N=s['peak_F_N'], peak_f_n_N=s['peak_f_n_N'],
+                peak_F_lat_N=s['peak_F_lat_N'], difficulty=s['difficulty'], dt_s=self.dt_s)
+            self.saved += 1
+            print(f"[force_trace] episode {ep}: {s['termination']}, peak |F| "
+                  f"{s['peak_F_N']:.1f} N, peak ||Fx,Fy|| {s['peak_F_lat_N']:.1f} N "
+                  f"({self.saved}/{FORCE_TRACE_MAX})", flush=True)
+            if self.saved >= FORCE_TRACE_MAX:
+                self.training_env.env_method('set_force_trace', False)
+        return True
 
 
 # A training callback for the curriculum: it sets the env's difficulty at the start, counts
@@ -236,6 +313,52 @@ class WallClock(BaseCallback):
         return True
 
 
+# Plays the scripted centering policy in `env` and adds every transition to the SAC replay
+# buffer, until at least `n_steps` transitions are in; the episode that reaches the count is
+# played to its end, so every demonstration episode is complete. Runs at difficulty 0 (no
+# GIVEN-frame error) and puts the env's difficulty back as it was afterwards. Returns the
+# statistics written to config.json.
+def add_demonstrations(model, env, n_steps):
+    old_difficulty = env.difficulty
+    env.set_difficulty(0.0)
+    steps = 0
+    seeds = []
+    terminations = collections.Counter()
+    try:
+        while steps < n_steps:
+            seed = DEMO_SEED_START + len(seeds)
+            seeds.append(seed)
+            obs, _ = env.reset(seed=seed)
+            while True:
+                action = centering_action(obs)
+                next_obs, reward, terminated, truncated, info = env.step(action)
+                done = terminated or truncated
+                # The buffer takes one row per parallel env, so each value gets a leading
+                # axis of length 1. The action needs no rescaling: the action space is
+                # already [-1, 1], which is what SAC stores. TimeLimit.truncated marks a
+                # time-out, so SAC still bootstraps from next_obs there instead of treating
+                # it as a true end. next_obs is the real last observation of the episode,
+                # because this loop resets the env itself.
+                model.replay_buffer.add(
+                    obs[None], next_obs[None], np.asarray(action)[None],
+                    np.array([reward], dtype=np.float32), np.array([done]),
+                    [{'TimeLimit.truncated': bool(truncated and not terminated)}])
+                steps += 1
+                obs = next_obs
+                if done:
+                    terminations[info['episode_summary']['termination']] += 1
+                    break
+    finally:
+        env.set_difficulty(old_difficulty)
+    successes = terminations.get('success', 0)
+    stats = dict(steps_requested=n_steps, steps_actual=steps, episodes=len(seeds),
+                 successes=successes, success_rate=successes / len(seeds) if seeds else 0.0,
+                 terminations=dict(sorted(terminations.items())), seeds=seeds, difficulty=0.0)
+    print(f"[demo] {steps} transitions from {len(seeds)} episodes, {successes} successes, "
+          f"terminations {stats['terminations']}", flush=True)
+    return stats
+
+
 # The whole training run: make the output folder, build the environment and the SAC model,
 # save the run's configuration, train, and save the final model.
 def main():
@@ -259,6 +382,11 @@ def main():
                 tensorboard_log=os.path.join(out_dir, 'tb'), verbose=0)
     # Checks that SAC really uses the discount the reward was designed for.
     assert model.gamma == GAMMA
+
+    # Demonstrations go into the replay buffer before training. learn() later resets the env
+    # with the seed SAC stored when it was built, so the training episodes are the same
+    # whether or not demonstrations ran first.
+    demo = add_demonstrations(model, env, args.demo_steps) if args.demo_steps > 0 else None
 
     # Everything needed to understand or repeat this run later: the arguments, the SAC
     # settings actually in use, the observation and action sizes, library versions, and the
@@ -286,17 +414,29 @@ def main():
         curriculum=(dict(enabled=True, levels=list(levels.levels), window=levels.window,
                          promote_at=levels.promote_at, start_level=levels.difficulty)
                     if levels is not None else dict(enabled=False)),
+        # The demonstration episodes (None without --demo-steps).
+        demo=demo,
+        # When a training episode's per-cycle force trace is saved.
+        force_traces=dict(max_episodes=FORCE_TRACE_MAX,
+                          terminations=list(FORCE_TRACE_TERMINATIONS),
+                          peak_F_above_N=FORCE_TRACE_PEAK_N),
     )
-    # Written before training starts, so it exists even if training crashes.
+    # Written before training starts (after the demonstrations), so it exists even if
+    # training crashes.
     with open(os.path.join(out_dir, 'config.json'), 'w') as f:
         json.dump(config, f, indent=2)
 
+    # Turn the env's per-cycle force trace on for training (after the demonstrations, so
+    # none of their episodes is traced); ForceTraces turns it off once it has saved enough.
+    env.set_force_trace(True)
+
     # The callbacks that run during training: periodic model checkpoints, the per-episode CSV,
-    # the speed printout, and the curriculum when it is on.
+    # the force traces, the speed printout, and the curriculum when it is on.
     callback_list = [
         CheckpointCallback(save_freq=args.checkpoint_every,
                            save_path=os.path.join(out_dir, 'checkpoints'), name_prefix='sac'),
         EpisodeCsv(os.path.join(out_dir, 'episodes.csv')),
+        ForceTraces(os.path.join(out_dir, 'force_traces'), env.body.dt_s),
         WallClock(),
     ]
     if levels is not None:

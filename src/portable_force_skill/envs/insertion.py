@@ -49,7 +49,9 @@ SEAT_HOLD_CYCLES = 200            # ... for this many consecutive cycles (0.2 s)
 OVERLAP_ABORT_M = 0.0002          # plug-socket penetration that means the solver broke down
 OFF_AXIS_ABORT_M = 0.020          # TRUE lateral distance beyond this ends the episode
 
-# Reward v0, per policy step. GAMMA must equal the learner's discount: potential-based
+# Reward v0, per policy step. The progress term is potential-based shaping,
+# W_PROGRESS * (GAMMA * Phi_now - Phi_prev), with Phi from potential() and Phi_now = 0 on the
+# step that ends the episode. GAMMA must equal the learner's discount: potential-based
 # shaping only leaves the optimal policy unchanged when the two agree.
 GAMMA = 0.99
 W_PROGRESS = 5.0
@@ -62,7 +64,10 @@ W_ROUGH = 0.05
 W_TIME = 0.01
 R_SUCCESS = 100.0
 R_ABORT = -50.0
-PHI_SCALE = np.array([0.05, 0.05, 0.10])   # [m] x, y, (seat - depth)
+# Scales of the two terms of the progress potential (see potential()): 1 mm of sideways
+# distance from the socket axis counts as much as 10 mm still to go in depth.
+PHI_LATERAL_M = 0.01              # [m] TRUE lateral distance per unit of potential
+PHI_DEPTH_M = 0.10                # [m] (seat - TRUE depth) per unit of potential
 REWARD_SCALE_F = 20.0             # [N]
 REWARD_SCALE_TAU = 2.0            # [N.m]
 
@@ -87,6 +92,19 @@ def seat_condition(tip_true, f_n, seat):
     # Deep enough, over the socket axis, and pressing. A NaN f_n fails the last test.
     return (depth >= seat - SEAT_TOL_M and lateral <= SUCCESS_LATERAL_M
             and f_n >= SUCCESS_FN_MIN_N)
+
+
+def potential(tip_true, seat):
+    """Progress potential Phi for the reward's shaping term; 0 is best, more negative is worse.
+
+    tip_true: TRUE tool_tip in the TRUE socket frame [m]. seat: seat depth [m].
+    Phi = -( lateral / PHI_LATERAL_M + (seat - depth) / PHI_DEPTH_M ): two separate terms
+    added together, one for how far the tip is from the socket axis and one for how much
+    depth is still to go. They are added rather than combined into one length, so getting
+    deeper never hides a sideways error.
+    """
+    x, y, depth = tip_true
+    return -(math.hypot(x, y) / PHI_LATERAL_M + (seat - depth) / PHI_DEPTH_M)
 
 
 def _rot(axis, a):
@@ -137,6 +155,10 @@ class InsertionEnv(gym.Env):
         # changes it; nothing else in the episode draw depends on it.
         self.difficulty = 1.0
         self.episode_cycles = int(round(episode_s / self.body.dt_s))
+        # Per-cycle force trace (see set_force_trace). None while recording is off, so an
+        # env that never records keeps no per-cycle data at all.
+        self._trace = None
+        self._trace_n = 0
 
         self.action_space = spaces.Box(-1.0, 1.0, shape=(C.ACTION_DIM,), dtype=np.float32)
         self.observation_space = spaces.Box(-np.inf, np.inf, shape=(C.OBS_DIM,), dtype=np.float32)
@@ -151,6 +173,61 @@ class InsertionEnv(gym.Env):
         if not (math.isfinite(d) and 0.0 <= d <= 1.0):
             raise ValueError(f'insertion_env: difficulty {d} is not in [0, 1]')
         self.difficulty = d
+
+    def set_force_trace(self, on):
+        """Turn the per-cycle force trace on or off; takes effect from the next cycle.
+
+        While on, every control cycle writes one row (see _trace_row) into arrays that are
+        allocated once, here, and reused for every episode. The step that ends an episode
+        then puts a copy of that episode's rows in info['force_trace']. While off, nothing is
+        stored per cycle and no trace is attached. A method rather than a plain attribute, so
+        a training library can call it through its vectorised-env wrapper.
+        """
+        if not on:
+            self._trace = None
+            return
+        if self._trace is None:
+            # Room for a whole episode plus one extra policy step, since the time limit is
+            # checked only at the end of a step. _trace_row grows the arrays if ever needed.
+            cap = self.episode_cycles + int(round(self.body.policy_period_s / self.body.dt_s))
+            self._trace = self._new_trace(cap)
+            self._trace_n = 0
+
+    @staticmethod
+    def _new_trace(cap):
+        """Empty trace arrays with room for `cap` cycles."""
+        return dict(
+            wrench_tool=np.full((cap, 6), np.nan),    # Fx Fy Fz [N], tx ty tz [N.m], TOOL frame
+            f_n=np.full(cap, np.nan),                 # [N] along GIVEN +z, positive = pressing
+            twist_cmd_task=np.full((cap, 6), np.nan), # vx vy vz [m/s], wx wy wz [rad/s], TASK
+            phase=np.zeros(cap, dtype=np.int8),       # PhaseDetector phase, index into PHASES
+            true_lateral_m=np.full(cap, np.nan),      # TRUE tip distance from the socket axis
+            true_depth_m=np.full(cap, np.nan),        # TRUE tip depth, + = into the socket
+            in_contact=np.zeros(cap, dtype=bool),     # ControlCycle's contact switch
+        )
+
+    def _trace_row(self, rec, tip_true):
+        """Write one control cycle into the trace. Only called while the trace is on."""
+        i = self._trace_n
+        cap = len(self._trace['f_n'])
+        if i >= cap:
+            # Out of room: copy everything into arrays twice the size.
+            bigger = self._new_trace(2 * cap)
+            for key, arr in self._trace.items():
+                bigger[key][:cap] = arr
+            self._trace = bigger
+        t = self._trace
+        t['wrench_tool'][i] = rec.wrench_tool
+        t['f_n'][i] = rec.f_n
+        # The commanded twist is an optional record field: a body that does not report it
+        # leaves NaN in the trace.
+        twist = getattr(rec, 'twist_cmd_task', None)
+        t['twist_cmd_task'][i] = np.nan if twist is None else twist
+        t['phase'][i] = int(rec.phase)
+        t['true_lateral_m'][i] = math.hypot(tip_true[0], tip_true[1])
+        t['true_depth_m'][i] = tip_true[2]
+        t['in_contact'][i] = bool(rec.in_contact)
+        self._trace_n = i + 1
 
     def _draw(self, options):
         """Every random number of the task's episode draw, in a fixed order, then the overrides."""
@@ -241,6 +318,8 @@ class InsertionEnv(gym.Env):
         self.sum_f_des = 0.0
         self.peak_f_n = 0.0
         self.peak_F = 0.0
+        self.peak_F_lat = 0.0            # largest ||Fx, Fy||, TOOL frame, this episode [N]
+        self._trace_n = 0                # the trace (if on) starts again with this episode
         self.disagree = 0
         self.term_totals = {}
         rec = res.cycles[-1]
@@ -268,9 +347,8 @@ class InsertionEnv(gym.Env):
         return math.hypot(x, y)
 
     def _phi(self, tip_base):
-        x, y, depth = self._true_tip(tip_base)
-        return -float(np.linalg.norm([x / PHI_SCALE[0], y / PHI_SCALE[1],
-                                      (self.seat - depth) / PHI_SCALE[2]]))
+        """Progress potential of one cycle's tip position (see potential())."""
+        return float(potential(self._true_tip(tip_base), self.seat))
 
     def _step_info(self, true_depth, believed_depth, phase, terms, reason):
         return dict(reward_terms=terms, true_depth_m=true_depth, believed_depth_m=believed_depth,
@@ -301,14 +379,21 @@ class InsertionEnv(gym.Env):
         jam_tau_sum = 0.0
         max_lat = 0.0                    # largest TRUE lateral distance in this step [m]
         for rec in res.cycles:
-            max_lat = max(max_lat, self._lateral(rec.tip_base))
+            tip_true = self._true_tip(rec.tip_base)
+            max_lat = max(max_lat, math.hypot(tip_true[0], tip_true[1]))
             self.max_phase = max(self.max_phase, int(rec.phase))
             w = rec.wrench_tool
             self.k += 1
             n += 1
             F = float(np.linalg.norm(w[:3]))
             peak_F = max(peak_F, F)
-            jam_f_sum += float(np.hypot(w[0], w[1]))
+            # Sideways force on the tool (TOOL frame x-y), used by the jamming term and
+            # logged as the episode's peak.
+            F_lat = float(np.hypot(w[0], w[1]))
+            self.peak_F_lat = max(self.peak_F_lat, F_lat)
+            if self._trace is not None:
+                self._trace_row(rec, tip_true)
+            jam_f_sum += F_lat
             jam_tau_sum += float(np.hypot(w[3], w[4]))
             if rec.phase >= _CONTACT:
                 force_err_sum += abs(rec.f_n - f_des)
@@ -369,6 +454,11 @@ class InsertionEnv(gym.Env):
         if terminated or truncated:
             info['episode_summary'] = self._episode_summary(
                 reason if terminated else 'time_limit', true_depth, believed_depth)
+            # With the trace on, hand over a copy of this episode's rows; the arrays
+            # themselves are reused by the next episode.
+            if self._trace is not None:
+                info['force_trace'] = {key: arr[:self._trace_n].copy()
+                                       for key, arr in self._trace.items()}
         return obs, reward, terminated, truncated, info
 
     def _episode_summary(self, reason, true_depth, believed_depth):
@@ -379,7 +469,8 @@ class InsertionEnv(gym.Env):
             tool_offset_believed_m=self.body.tool_offset_believed,
             termination=reason, true_depth_m=true_depth, believed_depth_m=believed_depth,
             seat_m=self.seat, mean_f_des_N=self.sum_f_des / self.steps,
-            peak_f_n_N=self.peak_f_n, peak_F_N=self.peak_F, length_steps=self.steps,
+            peak_f_n_N=self.peak_f_n, peak_F_N=self.peak_F, peak_F_lat_N=self.peak_F_lat,
+            length_steps=self.steps,
             length_s=self.k * self.body.dt_s, seated_disagree_steps=self.disagree,
             max_phase=self.max_phase, final_lateral_mm=self.final_lateral_m * 1e3,
             final_fn_N=self.final_f_n, difficulty=self.ep['difficulty'],

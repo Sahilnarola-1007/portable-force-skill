@@ -1,5 +1,5 @@
 """InsertionEnv: observation contract, scripted seating, a missed socket, the off-axis abort,
-the difficulty scale on the GIVEN-frame error, gymnasium's checker.
+the difficulty scale on the GIVEN-frame error, the force trace, gymnasium's checker.
 
 See test_insertion_env.md for what each test proves and what it does not.
 """
@@ -207,6 +207,56 @@ def test_difficulty_in_summary():
             if terminated or truncated:
                 break
         assert info['episode_summary']['difficulty'] == 0.25
+    finally:
+        e.close()
+
+
+TRACE_KEYS = ('wrench_tool', 'f_n', 'twist_cmd_task', 'phase', 'true_lateral_m',
+              'true_depth_m', 'in_contact')
+
+
+def _short_episode(e, seed):
+    """Reset, then all-zero actions until the episode ends; returns the last step's info."""
+    e.reset(seed=seed)
+    a = np.zeros(6, dtype=np.float32)
+    while True:
+        _, _, terminated, truncated, info = e.step(a)
+        if terminated or truncated:
+            return info
+
+
+def test_force_trace_matches_summary():
+    # A 0.1 s episode limit ends the episode (truncated) after a few steps.
+    e = InsertionEnv(body=BODY, models_dir=MODELS_DIR, episode_s=0.1)
+    try:
+        e.set_force_trace(True)
+        info = _short_episode(e, seed=0)
+        s = info['episode_summary']
+        t = info['force_trace']
+        assert set(t) == set(TRACE_KEYS)
+        # One row per control cycle of the episode.
+        n = int(round(s['length_s'] / e.body.dt_s))
+        for key in TRACE_KEYS:
+            assert len(t[key]) == n, key
+        # The Kinova body reports the commanded twist, so no row is left at NaN.
+        assert np.all(np.isfinite(t['twist_cmd_task']))
+        # The summary's peaks are the trace's peaks (both start from 0).
+        assert s['peak_F_N'] == max(0.0, float(np.max(np.linalg.norm(t['wrench_tool'][:, :3],
+                                                                     axis=1))))
+        assert s['peak_F_lat_N'] == max(0.0, float(np.max(np.hypot(t['wrench_tool'][:, 0],
+                                                                   t['wrench_tool'][:, 1]))))
+        # The trace's last row is the episode's final position.
+        assert t['true_lateral_m'][-1] * 1e3 == pytest.approx(s['final_lateral_mm'], rel=1e-12)
+        assert t['true_depth_m'][-1] == s['true_depth_m']
+        # A second episode starts its trace from its own first cycle.
+        info2 = _short_episode(e, seed=1)
+        assert len(info2['force_trace']['f_n']) == int(round(
+            info2['episode_summary']['length_s'] / e.body.dt_s))
+        # With the trace off, no trace is attached.
+        e.set_force_trace(False)
+        info3 = _short_episode(e, seed=2)
+        assert 'force_trace' not in info3
+        assert 'peak_F_lat_N' in info3['episode_summary']
     finally:
         e.close()
 

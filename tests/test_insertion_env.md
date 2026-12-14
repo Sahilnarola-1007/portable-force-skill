@@ -118,12 +118,32 @@ ends.
 
 **Pass.** The summary's `difficulty` is 0.25.
 
-## 8. `test_set_difficulty_rejects_out_of_range`
+## 8. `test_force_trace_matches_summary`
+
+**Goal.** With the force trace on, the episode's last step carries one trace row per control
+cycle, consistent with the episode summary; with it off, no trace is attached.
+
+**How.** An env with a 0.1 s episode limit, trace on, all-zero actions until the episode ends;
+a second episode; then trace off and a third episode.
+
+**Pass.**
+- The trace has exactly the keys `wrench_tool`, `f_n`, `twist_cmd_task`, `phase`,
+  `true_lateral_m`, `true_depth_m`, `in_contact`, each with one row per cycle of the episode.
+- `twist_cmd_task` is finite on every row, since this body reports it.
+- The summary's `peak_F_N` and `peak_F_lat_N` equal the trace's largest |F| and ‖Fx, Fy‖.
+- The last row's TRUE lateral distance and depth equal the summary's final values.
+- The second episode's trace has its own length, not the two episodes together.
+- With the trace off, `info` has no `force_trace`, and the summary still has `peak_F_lat_N`.
+
+**Does not prove.** The NaN fallback for a body without `twist_cmd_task`, or the growth of the
+trace arrays past one episode plus one policy step; neither is reached here.
+
+## 9. `test_set_difficulty_rejects_out_of_range`
 
 **Goal.** Only values in [0, 1] are accepted: −0.1, 1.1 and NaN each raise `ValueError`, and
 leave the difficulty at its previous value.
 
-## 9. `test_gymnasium_check_env`
+## 10. `test_gymnasium_check_env`
 
 **Goal.** gymnasium's own checker accepts the env: spaces, reset/step signatures and return
 types, and reset determinism under a seed. The render check is skipped (no render modes). The
