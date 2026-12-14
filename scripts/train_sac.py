@@ -8,9 +8,10 @@ Outputs, all in --out-dir (default ~/kinova_learning/runs/train/<timestamp>):
   config.json       arguments, SAC hyperparameters, package versions, git SHAs of both repos,
                     and the demonstration statistics when --demo-steps is used
   episodes.csv      one row per finished training episode
-  force_traces/     ep<N>.npz, a per-cycle force trace of up to FORCE_TRACE_MAX training
-                    episodes that ended in 'overload' or 'lateral' or had a peak |F| above
-                    FORCE_TRACE_PEAK_N; N is the episode column of episodes.csv
+  force_traces/     ep<N>.npz, a per-cycle force trace of training episodes that ended in
+                    'overload' or 'lateral' or had a peak |F| above FORCE_TRACE_PEAK_N, at
+                    most FORCE_TRACE_PER_WINDOW in each FORCE_TRACE_WINDOW_STEPS timesteps;
+                    N is the episode column of episodes.csv
   tb/               TensorBoard logs
   checkpoints/      a model every --checkpoint-every environment steps
   final_model.zip   the model after --steps environment steps
@@ -65,8 +66,10 @@ SAC_GAMMA = 0.99
 # Stop at once if the two discount factors ever drift apart.
 assert SAC_GAMMA == GAMMA, f'SAC gamma {SAC_GAMMA} != reward-shaping GAMMA {GAMMA}'
 
-# Force traces: save the per-cycle trace of at most this many training episodes ...
-FORCE_TRACE_MAX = 20
+# Force traces: save the per-cycle trace of at most FORCE_TRACE_PER_WINDOW training episodes
+# in each window of FORCE_TRACE_WINDOW_STEPS timesteps (window = timesteps // this) ...
+FORCE_TRACE_PER_WINDOW = 5
+FORCE_TRACE_WINDOW_STEPS = 100_000
 # ... that ended in one of these terminations, or whose peak |F| went above FORCE_TRACE_PEAK_N.
 FORCE_TRACE_TERMINATIONS = ('overload', 'lateral')
 FORCE_TRACE_PEAK_N = 40.0
@@ -210,22 +213,45 @@ class EpisodeCsv(BaseCallback):
             self.file.close()
 
 
-# A training callback that saves the per-cycle force trace of the first FORCE_TRACE_MAX
-# training episodes with a large force. main() turns the env's trace on before training; the
-# env then puts each finished episode's trace in info['force_trace'], and this callback keeps
-# only the ones that qualify. Once it has saved enough, it turns the trace off, so the rest of
-# training stores nothing per cycle.
+# A training callback that saves the per-cycle force trace of training episodes with a large
+# force, at most FORCE_TRACE_PER_WINDOW of them in each window of FORCE_TRACE_WINDOW_STEPS
+# timesteps, so traces come from every stage of training, not only the start. main() turns the
+# env's trace on before training; the env then puts each finished episode's trace in
+# info['force_trace'], and this callback keeps only the ones that qualify. Once a window's
+# quota is used up it turns the trace off, so the rest of that window stores nothing per
+# cycle, and it turns the trace back on when the next window starts.
 class ForceTraces(BaseCallback):
-    """Writes force_traces/ep<N>.npz for the first episodes that overload or peak high."""
+    """Writes force_traces/ep<N>.npz for episodes that overload or peak high, per window."""
 
     def __init__(self, out_dir, dt_s):
         super().__init__()
         self.out_dir = out_dir
         self.dt_s = dt_s                 # control cycle period [s], saved with each trace
         self.episodes = 0                # counted exactly as EpisodeCsv counts them
-        self.saved = 0
+        self.saved = 0                   # traces saved in the whole run
+        self.window = 0                  # current window = timesteps // FORCE_TRACE_WINDOW_STEPS
+        self.saved_in_window = 0         # traces saved in the current window
+        self.armed = True                # main() turns the trace on before training starts
+        # True while the running episode started before the trace was turned back on: its
+        # trace misses the episode's first cycles, so it is not saved.
+        self.partial = False
+
+    def _set_armed(self, on):
+        """Turn the env's trace on or off, and remember which."""
+        self.training_env.env_method('set_force_trace', on)
+        self.armed = on
 
     def _on_step(self):
+        # A new window: its quota starts from zero. If the trace was off because the last
+        # window's quota ran out, turn it back on. The episode running now began while it was
+        # off, so its trace is incomplete; it is skipped (see the loop below).
+        window = self.num_timesteps // FORCE_TRACE_WINDOW_STEPS
+        if window != self.window:
+            self.window = window
+            self.saved_in_window = 0
+            if not self.armed:
+                self._set_armed(True)
+                self.partial = True
         for info in self.locals['infos']:
             s = info.get('episode_summary')
             if s is None:
@@ -234,7 +260,11 @@ class ForceTraces(BaseCallback):
             # Episode number as in the episode column of episodes.csv.
             ep = self.episodes
             self.episodes += 1
-            if trace is None or self.saved >= FORCE_TRACE_MAX:
+            # This episode has ended, so the next one starts with the trace already on (if it
+            # is on) and is recorded from its first cycle.
+            partial = self.partial
+            self.partial = False
+            if trace is None or partial or self.saved_in_window >= FORCE_TRACE_PER_WINDOW:
                 continue
             if not (s['termination'] in FORCE_TRACE_TERMINATIONS
                     or s['peak_F_N'] > FORCE_TRACE_PEAK_N):
@@ -245,13 +275,17 @@ class ForceTraces(BaseCallback):
                 os.path.join(self.out_dir, f'ep{ep}.npz'), **trace,
                 episode=ep, timesteps=self.num_timesteps, termination=s['termination'],
                 plug_type=s['plug_type'], peak_F_N=s['peak_F_N'], peak_f_n_N=s['peak_f_n_N'],
-                peak_F_lat_N=s['peak_F_lat_N'], difficulty=s['difficulty'], dt_s=self.dt_s)
+                peak_F_lat_N=s['peak_F_lat_N'], difficulty=s['difficulty'], dt_s=self.dt_s,
+                window=self.window)
             self.saved += 1
+            self.saved_in_window += 1
             print(f"[force_trace] episode {ep}: {s['termination']}, peak |F| "
                   f"{s['peak_F_N']:.1f} N, peak ||Fx,Fy|| {s['peak_F_lat_N']:.1f} N "
-                  f"({self.saved}/{FORCE_TRACE_MAX})", flush=True)
-            if self.saved >= FORCE_TRACE_MAX:
-                self.training_env.env_method('set_force_trace', False)
+                  f"(window {self.window}: {self.saved_in_window}/{FORCE_TRACE_PER_WINDOW})",
+                  flush=True)
+            # Quota for this window used up: stop recording until the next window.
+            if self.saved_in_window >= FORCE_TRACE_PER_WINDOW and self.armed:
+                self._set_armed(False)
         return True
 
 
@@ -417,7 +451,8 @@ def main():
         # The demonstration episodes (None without --demo-steps).
         demo=demo,
         # When a training episode's per-cycle force trace is saved.
-        force_traces=dict(max_episodes=FORCE_TRACE_MAX,
+        force_traces=dict(per_window=FORCE_TRACE_PER_WINDOW,
+                          window_steps=FORCE_TRACE_WINDOW_STEPS,
                           terminations=list(FORCE_TRACE_TERMINATIONS),
                           peak_F_above_N=FORCE_TRACE_PEAK_N),
     )
@@ -427,7 +462,8 @@ def main():
         json.dump(config, f, indent=2)
 
     # Turn the env's per-cycle force trace on for training (after the demonstrations, so
-    # none of their episodes is traced); ForceTraces turns it off once it has saved enough.
+    # none of their episodes is traced); ForceTraces turns it off while a window's quota is
+    # used up and back on at the next window.
     env.set_force_trace(True)
 
     # The callbacks that run during training: periodic model checkpoints, the per-episode CSV,

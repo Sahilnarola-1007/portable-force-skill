@@ -124,7 +124,7 @@ ends.
 cycle, consistent with the episode summary; with it off, no trace is attached.
 
 **How.** An env with a 0.1 s episode limit, trace on, all-zero actions until the episode ends;
-a second episode; then trace off and a third episode.
+a second episode; then trace off and a third episode; then trace on again and a fourth.
 
 **Pass.**
 - The trace has exactly the keys `wrench_tool`, `f_n`, `twist_cmd_task`, `phase`,
@@ -134,9 +134,12 @@ a second episode; then trace off and a third episode.
 - The last row's TRUE lateral distance and depth equal the summary's final values.
 - The second episode's trace has its own length, not the two episodes together.
 - With the trace off, `info` has no `force_trace`, and the summary still has `peak_F_lat_N`.
+- Turned back on, the next episode again has one row per cycle (training turns the trace off
+  when a window's quota is used up and on again at the next window).
 
 **Does not prove.** The NaN fallback for a body without `twist_cmd_task`, or the growth of the
-trace arrays past one episode plus one policy step; neither is reached here.
+trace arrays past one episode plus one policy step; neither is reached here. The per-window
+quota itself lives in `scripts/train_sac.py` and is not tested here.
 
 ## 9. `test_set_difficulty_rejects_out_of_range`
 

@@ -257,6 +257,12 @@ def test_force_trace_matches_summary():
         info3 = _short_episode(e, seed=2)
         assert 'force_trace' not in info3
         assert 'peak_F_lat_N' in info3['episode_summary']
+        # Turned back on (as training does at the start of each quota window), the next
+        # episode is recorded again from its first cycle.
+        e.set_force_trace(True)
+        info4 = _short_episode(e, seed=3)
+        assert len(info4['force_trace']['f_n']) == int(round(
+            info4['episode_summary']['length_s'] / e.body.dt_s))
     finally:
         e.close()
 
