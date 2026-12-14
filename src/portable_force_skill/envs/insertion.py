@@ -66,7 +66,7 @@ PHI_SCALE = np.array([0.05, 0.05, 0.10])   # [m] x, y, (seat - depth)
 REWARD_SCALE_F = 20.0             # [N]
 REWARD_SCALE_TAU = 2.0            # [N.m]
 
-TERMINATIONS = ('success', 'overload', 'hold', 'gap', 'nan', 'overlap', 'off_axis')
+TERMINATIONS = ('success', 'overload', 'lateral', 'hold', 'gap', 'nan', 'overlap', 'off_axis')
 
 _CONTACT = C.PHASES.index('CONTACT')
 _SEATED = C.PHASES.index('SEATED')
