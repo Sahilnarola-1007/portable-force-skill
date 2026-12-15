@@ -49,17 +49,33 @@ SEAT_HOLD_CYCLES = 200            # ... for this many consecutive cycles (0.2 s)
 OVERLAP_ABORT_M = 0.0002          # plug-socket penetration that means the solver broke down
 OFF_AXIS_ABORT_M = 0.020          # TRUE lateral distance beyond this ends the episode
 
-# Reward v0, per policy step. The progress term is potential-based shaping,
-# W_PROGRESS * (GAMMA * Phi_now - Phi_prev), with Phi from potential() and Phi_now = 0 on the
-# step that ends the episode. GAMMA must equal the learner's discount: potential-based
-# shaping only leaves the optimal policy unchanged when the two agree.
-GAMMA = 0.99
+# Reward v1, per policy step. Written into each training run's config.json.
+REWARD_VERSION = 'v1'
+#
+# Progress term: W_PROGRESS * (Phi_now - Phi_prev), with Phi from potential() worked out from
+# the real tip position on every step, the step that ends the episode included. Over a whole
+# episode the terms add up to W_PROGRESS * (Phi_end - Phi_start), so the policy is paid only
+# for getting closer, and a policy that stands still gets exactly 0.
+#
+# Why not the usual discounted form W_PROGRESS * (gamma * Phi_now - Phi_prev) with Phi_now = 0
+# at the end (reward v0): Phi is negative, so that form pays a small bonus on every step just
+# for staying alive (+0.05 * |Phi| per step), and it pays back +W_PROGRESS * |Phi| on the step
+# of every abort. A long training run learned to hover and collect both. The undiscounted form
+# removes the bonus. The price: it is no longer the shaping form that is guaranteed to leave
+# the best policy unchanged; we accept that.
 W_PROGRESS = 5.0
-W_FORCE = 1.0
+# Peak force term: penalises the largest pressing force along the insertion axis in a step.
 W_PEAK = 2.0
-PEAK_FREE_N = 25.0               # |F| above this is penalised
-W_JAM_F = 0.5
-W_JAM_TAU = 0.5
+PEAK_FREE_N = 25.0               # f_n (along GIVEN +z, positive = pressing) above this is penalised
+# Jamming terms: sideways force and tilting torque on the tool. Below a free level they cost
+# nothing, so normal contact during insertion is not charged; above it the cost grows with the
+# square of the excess.
+W_JAM_F = 2.0
+JAM_FREE_N = 15.0                # [N] ||Fx, Fy|| (TOOL frame) above this is penalised
+W_JAM_TAU = 2.0
+# [N.m] ||tx, ty|| (TOOL frame) above this is penalised. Picked as about the torque of the
+# 15 N free sideways force on a lever of roughly 0.1 m; an approximate value, not a measured one.
+JAM_FREE_NM = 1.5
 W_ROUGH = 0.05
 W_TIME = 0.01
 R_SUCCESS = 100.0
@@ -95,16 +111,72 @@ def seat_condition(tip_true, f_n, seat):
 
 
 def potential(tip_true, seat):
-    """Progress potential Phi for the reward's shaping term; 0 is best, more negative is worse.
+    """Progress potential Phi; 0 is best, more negative is worse.
 
     tip_true: TRUE tool_tip in the TRUE socket frame [m]. seat: seat depth [m].
     Phi = -( lateral / PHI_LATERAL_M + (seat - depth) / PHI_DEPTH_M ): two separate terms
     added together, one for how far the tip is from the socket axis and one for how much
     depth is still to go. They are added rather than combined into one length, so getting
     deeper never hides a sideways error.
+
+    The progress reward (see progress_reward()) pays the change in Phi from one step to the
+    next, so it is a measure of where the tip is, not a reward in itself.
     """
     x, y, depth = tip_true
     return -(math.hypot(x, y) / PHI_LATERAL_M + (seat - depth) / PHI_DEPTH_M)
+
+
+def progress_reward(phi_now, phi_prev):
+    """Progress term of one policy step: W_PROGRESS * (Phi_now - Phi_prev).
+
+    phi_now: Phi at the end of this step; phi_prev: Phi at the end of the previous step (or
+    at reset). Both come from potential() on the real tip position, also on the step that ends
+    the episode. Positive when the tip got closer, exactly 0 when it did not move.
+    """
+    return W_PROGRESS * (phi_now - phi_prev)
+
+
+def _finite(values):
+    """The finite entries of a sequence of numbers, as floats."""
+    return [float(v) for v in values if math.isfinite(v)]
+
+
+def peak_penalty(f_n_cycles):
+    """Peak force term of one policy step (0 or negative).
+
+    f_n_cycles: f_n [N] of each control cycle of the step, along GIVEN +z, positive = pressing.
+    Takes the largest finite f_n of the step (0 if no cycle has a finite one); only the part
+    above PEAK_FREE_N costs, growing with its square.
+    """
+    peak = max(_finite(f_n_cycles), default=0.0)
+    return -W_PEAK * max(0.0, (peak - PEAK_FREE_N) / REWARD_SCALE_F) ** 2
+
+
+def _mean_excess_sq(values, free, scale):
+    """Mean over the finite entries of max(0, (v - free) / scale)^2; 0 if none is finite."""
+    vals = _finite(values)
+    if not vals:
+        return 0.0
+    return sum(max(0.0, (v - free) / scale) ** 2 for v in vals) / len(vals)
+
+
+def jam_force_penalty(F_lat_cycles):
+    """Sideways-force term of one policy step (0 or negative).
+
+    F_lat_cycles: ||Fx, Fy|| [N] of each control cycle of the step, TOOL frame. Each cycle
+    costs max(0, (F_lat - JAM_FREE_N) / REWARD_SCALE_F)^2; the term is -W_JAM_F times the mean
+    of that cost over the step's cycles. Cycles with a non-finite value are left out of the mean.
+    """
+    return -W_JAM_F * _mean_excess_sq(F_lat_cycles, JAM_FREE_N, REWARD_SCALE_F)
+
+
+def jam_torque_penalty(tau_lat_cycles):
+    """Tilting-torque term of one policy step (0 or negative).
+
+    tau_lat_cycles: ||tx, ty|| [N.m] of each control cycle of the step, TOOL frame. Same shape
+    as jam_force_penalty(), with JAM_FREE_NM, REWARD_SCALE_TAU and W_JAM_TAU.
+    """
+    return -W_JAM_TAU * _mean_excess_sq(tau_lat_cycles, JAM_FREE_NM, REWARD_SCALE_TAU)
 
 
 def _rot(axis, a):
@@ -319,6 +391,10 @@ class InsertionEnv(gym.Env):
         self.peak_f_n = 0.0
         self.peak_F = 0.0
         self.peak_F_lat = 0.0            # largest ||Fx, Fy||, TOOL frame, this episode [N]
+        # Sum and count of the finite f_n of the cycles in CONTACT or a later phase, for the
+        # episode's mean pressing force in contact.
+        self.fn_contact_sum = 0.0
+        self.fn_contact_n = 0
         self._trace_n = 0                # the trace (if on) starts again with this episode
         self.disagree = 0
         self.term_totals = {}
@@ -372,11 +448,11 @@ class InsertionEnv(gym.Env):
         res = self.body.step(cmd, stop=self._seat_check)
         reason = res.abort if res.abort is not None else ('success' if res.stopped else None)
 
-        n = 0
-        force_err_sum = 0.0
-        peak_F = 0.0
-        jam_f_sum = 0.0
-        jam_tau_sum = 0.0
+        peak_F = 0.0                     # largest |F| in this step, for logging only [N]
+        # Per-cycle values of this step, for the peak and jamming reward terms.
+        f_n_cycles = []                  # f_n [N], along GIVEN +z, positive = pressing
+        F_lat_cycles = []                # ||Fx, Fy|| [N], TOOL frame
+        tau_lat_cycles = []              # ||tx, ty|| [N.m], TOOL frame
         max_lat = 0.0                    # largest TRUE lateral distance in this step [m]
         for rec in res.cycles:
             tip_true = self._true_tip(rec.tip_base)
@@ -384,7 +460,6 @@ class InsertionEnv(gym.Env):
             self.max_phase = max(self.max_phase, int(rec.phase))
             w = rec.wrench_tool
             self.k += 1
-            n += 1
             F = float(np.linalg.norm(w[:3]))
             peak_F = max(peak_F, F)
             # Sideways force on the tool (TOOL frame x-y), used by the jamming term and
@@ -393,10 +468,13 @@ class InsertionEnv(gym.Env):
             self.peak_F_lat = max(self.peak_F_lat, F_lat)
             if self._trace is not None:
                 self._trace_row(rec, tip_true)
-            jam_f_sum += F_lat
-            jam_tau_sum += float(np.hypot(w[3], w[4]))
-            if rec.phase >= _CONTACT:
-                force_err_sum += abs(rec.f_n - f_des)
+            f_n_cycles.append(rec.f_n)
+            F_lat_cycles.append(F_lat)
+            tau_lat_cycles.append(float(np.hypot(w[3], w[4])))
+            # Pressing force while in contact, for the episode's mean_fn_contact_N.
+            if rec.phase >= _CONTACT and math.isfinite(rec.f_n):
+                self.fn_contact_sum += rec.f_n
+                self.fn_contact_n += 1
             self.peak_f_n = max(self.peak_f_n, rec.f_n) if math.isfinite(rec.f_n) else self.peak_f_n
         last = res.cycles[-1]
         true_depth = self._true_depth(last.tip_base)
@@ -417,14 +495,14 @@ class InsertionEnv(gym.Env):
         terminated = reason is not None
         truncated = (not terminated) and self.k >= self.episode_cycles
 
-        # Reward v0.
-        phi_now = 0.0 if terminated else self._phi(last.tip_base)
+        # Reward v1. Phi comes from the real tip position on every step, the last one included
+        # (see the comment above W_PROGRESS).
+        phi_now = self._phi(last.tip_base)
         terms = {
-            'progress': W_PROGRESS * (GAMMA * phi_now - self.phi_prev),
-            'force': -W_FORCE * (force_err_sum / n) / REWARD_SCALE_F,
-            'peak': -W_PEAK * max(0.0, (peak_F - PEAK_FREE_N) / REWARD_SCALE_F) ** 2,
-            'jam_force': -W_JAM_F * (jam_f_sum / n) / REWARD_SCALE_F,
-            'jam_torque': -W_JAM_TAU * (jam_tau_sum / n) / REWARD_SCALE_TAU,
+            'progress': progress_reward(phi_now, self.phi_prev),
+            'peak': peak_penalty(f_n_cycles),
+            'jam_force': jam_force_penalty(F_lat_cycles),
+            'jam_torque': jam_torque_penalty(tau_lat_cycles),
             'roughness': 0.0 if self.a_prev is None
             else -W_ROUGH * float(np.sum((a - self.a_prev) ** 2)),
             'time': -W_TIME,
@@ -469,6 +547,10 @@ class InsertionEnv(gym.Env):
             tool_offset_believed_m=self.body.tool_offset_believed,
             termination=reason, true_depth_m=true_depth, believed_depth_m=believed_depth,
             seat_m=self.seat, mean_f_des_N=self.sum_f_des / self.steps,
+            # Mean f_n over the cycles in CONTACT or a later phase; NaN if the episode never
+            # reached contact.
+            mean_fn_contact_N=(self.fn_contact_sum / self.fn_contact_n if self.fn_contact_n
+                               else float('nan')),
             peak_f_n_N=self.peak_f_n, peak_F_N=self.peak_F, peak_F_lat_N=self.peak_F_lat,
             length_steps=self.steps,
             length_s=self.k * self.body.dt_s, seated_disagree_steps=self.disagree,

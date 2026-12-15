@@ -1,9 +1,11 @@
 """InsertionEnv: observation contract, scripted seating, a missed socket, the off-axis abort,
-the difficulty scale on the GIVEN-frame error, the force trace, gymnasium's checker.
+the reward v1 terms, the difficulty scale on the GIVEN-frame error, the force trace,
+gymnasium's checker.
 
 See test_insertion_env.md for what each test proves and what it does not.
 """
 
+import math
 import os
 
 import numpy as np
@@ -13,8 +15,9 @@ from gymnasium.utils.env_checker import check_env
 from portable_force_skill import contract as C
 from portable_force_skill.bodies import available
 from portable_force_skill.contract import F_DES_MAX, POS_SCALE
-from portable_force_skill.envs.insertion import (OFF_AXIS_ABORT_M, SUCCESS_FN_MIN_N,
-                                                  SUCCESS_LATERAL_M, InsertionEnv)
+from portable_force_skill.envs.insertion import (OFF_AXIS_ABORT_M, PHI_DEPTH_M, PHI_LATERAL_M,
+                                                  SUCCESS_FN_MIN_N, SUCCESS_LATERAL_M,
+                                                  W_PROGRESS, InsertionEnv)
 from portable_force_skill.tasks.plug_socket import PLUG_TYPES, nominal_plug
 
 BODY = 'kinova_gen3_7dof'
@@ -99,9 +102,12 @@ def test_scripted_policy_seats(env, plug_type):
           f"{s['true_depth_m']*1e3:.3f} mm of seat {s['seat_m']*1e3:.3f} mm, seated disagree "
           f"{s['seated_disagree_steps']}, interventions {s['interventions']}")
     print(f"[{plug_type}] final lateral {s['final_lateral_mm']:.3f} mm, final f_n "
-          f"{s['final_fn_N']:.3f} N, max phase {s['max_phase']}")
+          f"{s['final_fn_N']:.3f} N, max phase {s['max_phase']}, mean f_n in contact "
+          f"{s['mean_fn_contact_N']:.3f} N")
     print(f"[{plug_type}] reward totals {s['reward_totals']}")
     assert s['termination'] == 'success'
+    # This episode reaches contact, so the mean pressing force in contact is a number.
+    assert math.isfinite(s['mean_fn_contact_N'])
     assert s['length_s'] <= 30.0
     # The success rule's lateral and force conditions, seen in the summary.
     assert s['final_lateral_mm'] <= SUCCESS_LATERAL_M * 1e3
@@ -140,6 +146,46 @@ def test_lateral_drift_aborts_off_axis(env):
     assert s['termination'] == 'off_axis'
     # Past the limit, by at most one step's travel (the step runs to its end).
     assert OFF_AXIS_ABORT_M * 1e3 < s['final_lateral_mm'] < OFF_AXIS_ABORT_M * 1e3 + 5.0
+
+
+REWARD_V1_TERMS = {'progress', 'peak', 'jam_force', 'jam_torque', 'roughness', 'time',
+                   'terminal'}
+
+
+def test_reward_v1_terms_and_summary(env):
+    # Same set-up as the off-axis test: the tip drifts sideways with no descent until the
+    # episode ends 'off_axis', more than 20 mm from the socket axis, never in contact.
+    env.reset(seed=3, options={
+        'plug_type': 'nema3', 'nominal_plug': True, 'clearance_m': SCRIPT_CLEARANCE_M,
+        'kp': SCRIPT_KP, 'start_height_m': SCRIPT_START_HEIGHT_M, 'aligned': True,
+        'frame_error': False, 'tool_offset_error_m': 0.0})
+    phi_start = env.phi_prev             # Phi of the tip right after reset
+    a = np.zeros(6, dtype=np.float32)
+    a[0] = -1.0                          # f_des = 0 N
+    a[1] = 1.0                           # vx at full scale
+    while True:
+        _, _, terminated, truncated, info = env.step(a)
+        # Reward v1 has no force-tracking term.
+        assert set(info['reward_terms']) == REWARD_V1_TERMS
+        if terminated or truncated:
+            s = info['episode_summary']
+            break
+    assert s['termination'] == 'off_axis'
+    # Never in contact, so there is no mean pressing force in contact.
+    assert 'mean_fn_contact_N' in s
+    assert math.isnan(s['mean_fn_contact_N'])
+    # Phi at the end, worked out from the summary's final position. It is NOT read from
+    # env.phi_prev: step() copies its Phi into phi_prev, so phi_prev would agree with a wrong
+    # Phi = 0 on the last step and the check below would still pass.
+    phi_end = -(s['final_lateral_mm'] * 1e-3 / PHI_LATERAL_M
+                + (s['seat_m'] - s['true_depth_m']) / PHI_DEPTH_M)
+    print(f"\nPhi start {phi_start:.4f}, Phi end {phi_end:.4f}, progress total "
+          f"{s['reward_totals']['progress']:.4f}, steps {s['length_steps']}")
+    # More than 20 mm off the axis: Phi below -2, so an abort refund of 5 * |Phi| would show.
+    assert phi_end < -2.0
+    # The progress terms add up to 5 * (Phi_end - Phi_start): the last step used the real Phi.
+    assert s['reward_totals']['progress'] == pytest.approx(W_PROGRESS * (phi_end - phi_start),
+                                                           rel=1e-9, abs=1e-9)
 
 
 DIFFICULTY_SEEDS = range(20)

@@ -32,9 +32,11 @@ GIVEN z) reaches seat − 3 mm, then 5 N for the rest of the episode. All motion
 **Pass.** The episode terminates with reason `success` within 30 s. Success needs three
 conditions together on every cycle of a 0.2 s hold: TRUE depth ≥ seat − 1 mm, TRUE lateral
 distance of the tip from the socket axis ≤ 2 mm, and f_n ≥ 2 N (pressing). The episode
-summary's final lateral distance must be ≤ 2 mm and its final f_n ≥ 2 N. The printed lines
-(`pytest -s`) give the seat time, peak |F|, peak f_n, final lateral distance, final f_n,
-highest phase and the per-term reward totals.
+summary's final lateral distance must be ≤ 2 mm and its final f_n ≥ 2 N. The episode reaches
+contact, so the summary's `mean_fn_contact_N` (mean f_n over the cycles in CONTACT or later)
+must be a finite number. The printed lines (`pytest -s`) give the seat time, peak |F|, peak
+f_n, final lateral distance, final f_n, highest phase, mean f_n in contact and the per-term
+reward totals.
 
 **Does not prove.** Anything about contact handling on the way in: at 1.5 mm clearance and an
 aligned start the prongs drop in without touching the hole walls. The only contact is the plug
@@ -80,7 +82,43 @@ line gives the step count and the final lateral distance.
 **Does not prove.** That the abort fires before the tip reaches below the face plane; it is a
 distance limit, not a depth limit.
 
-## 5. `test_difficulty_zero_removes_frame_error`
+## 5. `test_reward_v1_terms_and_summary`
+
+**Goal.** The env uses reward v1: there is no force-tracking term, the episode summary has the
+mean pressing force in contact, and the step that ends the episode is scored with the real
+progress potential Φ.
+
+**Why.** Reward v0 set Φ = 0 on the step that ends the episode. Since Φ is negative, every
+abort paid back +5 · |Φ| (an "abort refund"). This test guards against that rule coming back.
+
+**Setup.** As test 4: no descent and full +x speed, so the episode ends `off_axis` more than
+20 mm from the socket axis and never reaches contact. Φ_start is `env.phi_prev` right after
+reset.
+
+**How Φ_end is found.** Φ_end is computed from the episode summary's final position:
+
+Φ_end = −( final_lateral / 0.01 + (seat − true_depth) / 0.10 ), in metres.
+
+It is not read from `env.phi_prev`. At the end of every step, `step()` copies the Φ it used into
+`phi_prev`. If the last step wrongly used Φ = 0, `phi_prev` would also be 0, the two would
+agree, and the test would still pass.
+
+**Pass.**
+- Every step's `reward_terms` has exactly the terms `progress`, `peak`, `jam_force`,
+  `jam_torque`, `roughness`, `time` and `terminal`, so there is no `force` term.
+- The episode ends `off_axis`.
+- The summary has `mean_fn_contact_N`, and it is NaN because contact was never reached.
+- Φ_end < −2.0, so a refund of 5 · |Φ_end| (more than 10) would be easy to see.
+- The episode's progress total ≈ 5 · (Φ_end − Φ_start), to 1e-9.
+
+The printed line gives Φ_start, Φ_end, the progress total and the step count.
+
+**Does not prove.** That the peak and jamming terms are correct inside the env: this episode
+has no contact, so they stay 0. Their formulas are tested without the body in test_potential.md.
+It also does not check `mean_fn_contact_N` on an episode with contact; test 2 only checks
+that it is finite there.
+
+## 6. `test_difficulty_zero_removes_frame_error`
 
 **Goal.** At difficulty 0 there is no GIVEN-frame error at all: the body is told exactly where
 the socket is.
@@ -90,7 +128,7 @@ the socket is.
 **Pass.** On every reset, the drawn position, yaw and tilt errors are exactly 0, the GIVEN
 origin and rotation equal the TRUE ones exactly, and the episode draw records difficulty 0.
 
-## 6. `test_difficulty_scales_only_frame_error`
+## 7. `test_difficulty_scales_only_frame_error`
 
 **Goal.** The difficulty scales the GIVEN-frame error and nothing else, and the default is the
 full ranges.
@@ -108,7 +146,7 @@ difficulty 1.0, then difficulty 0.5.
 **Does not prove.** That the halved draw is uniform over the halved range; that follows from
 scaling a uniform draw, and is not sampled here.
 
-## 7. `test_difficulty_in_summary`
+## 8. `test_difficulty_in_summary`
 
 **Goal.** The difficulty an episode was played at reaches the episode summary (and from there
 the training CSV).
@@ -118,7 +156,7 @@ ends.
 
 **Pass.** The summary's `difficulty` is 0.25.
 
-## 8. `test_force_trace_matches_summary`
+## 9. `test_force_trace_matches_summary`
 
 **Goal.** With the force trace on, the episode's last step carries one trace row per control
 cycle, consistent with the episode summary; with it off, no trace is attached.
@@ -141,12 +179,12 @@ a second episode; then trace off and a third episode; then trace on again and a 
 trace arrays past one episode plus one policy step; neither is reached here. The per-window
 quota itself lives in `scripts/train_sac.py` and is not tested here.
 
-## 9. `test_set_difficulty_rejects_out_of_range`
+## 10. `test_set_difficulty_rejects_out_of_range`
 
 **Goal.** Only values in [0, 1] are accepted: −0.1, 1.1 and NaN each raise `ValueError`, and
 leave the difficulty at its previous value.
 
-## 10. `test_gymnasium_check_env`
+## 11. `test_gymnasium_check_env`
 
 **Goal.** gymnasium's own checker accepts the env: spaces, reset/step signatures and return
 types, and reset determinism under a seed. The render check is skipped (no render modes). The

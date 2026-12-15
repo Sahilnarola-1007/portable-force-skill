@@ -1,17 +1,18 @@
 # test_potential
 
-Tests for `portable_force_skill.envs.insertion.potential`, the potential Φ of the reward's
-progress term. They place the tip by hand in the TRUE socket frame and need no body, so they
-also run in CI.
+Tests for the reward's progress potential `potential()` and the per-step reward formulas in
+`portable_force_skill.envs.insertion`: `progress_reward`, `peak_penalty`, `jam_force_penalty` and
+`jam_torque_penalty`. They use hand-picked values and need no body, so they also run in CI.
 
 The potential, in metres, TRUE frame:
 
 Φ = −( √(x² + y²) / 0.01 + (seat − depth) / 0.10 )
 
 with `PHI_LATERAL_M` = 0.01 m and `PHI_DEPTH_M` = 0.10 m. The progress reward is
-5 · (0.99 · Φ_now − Φ_prev), with Φ_now = 0 on the step that ends the episode.
+5 · (Φ_now − Φ_prev), with the real Φ on every step, including the step that ends the
+episode.
 
-All cases use a seat depth of 10.4 mm.
+The potential cases use a seat depth of 10.4 mm.
 
 ## 1. `test_seated_on_axis_is_zero`
 
@@ -33,9 +34,79 @@ diagonal, so the lateral term uses the distance from the axis, not each coordina
 combined length would give about −0.141. A general pose (2.3 mm, −4.1 mm, 35 mm above the face)
 matches the formula written out.
 
+## 5. `test_progress_standing_still_is_zero`
+
+**Goal.** A policy that does not move earns nothing from the progress term.
+
+**Why.** Reward v0 used 5 · (0.99 · Φ_now − Φ_prev). With Φ < 0 that paid +0.05 · |Φ| on every
+step for standing still. A 1M-step run learned to hover and collect it.
+
+**Expected.** Φ_prev = Φ_now = −1.34 gives exactly 0.
+
+## 6. `test_progress_one_mm_closer`
+
+**Goal.** Moving the tip 1 mm closer to the socket axis, at the same depth, pays
+5 · 0.1 = +0.5.
+
+## 7. `test_progress_sums_to_end_minus_start`
+
+**Goal.** Over several steps the progress terms add up to 5 · (Φ_end − Φ_start), whatever path
+the tip takes in between. Three steps through four hand-placed tips are used.
+
+## 8. `test_progress_last_step_uses_real_phi`
+
+**Goal.** On the step that ends an episode, a tip that did not move earns 0.
+
+**Why.** Reward v0 set Φ_now = 0 on that step, which paid back +5 · |Φ| on every abort. The case
+uses a tip 25 mm off the axis (Φ < −2), and also shows the +5 · |Φ| that v0 would have paid.
+
+**Expected.** `progress_reward(Φ, Φ)` = 0.
+
+## 9. `test_peak_values`
+
+**Goal.** The peak term is free up to 25 N and then −2 · ((f_n − 25) / 20)².
+
+**Expected.** f_n 20 N → 0, 25 N → 0, 45 N → −2.0, 50 N → −3.125.
+
+## 10. `test_peak_takes_largest_finite`
+
+**Goal.** The peak term uses the step's largest finite f_n, and skips NaN cycles.
+
+**Expected.**
+- [3, 45, 10] N → −2.0.
+- [NaN, 45, NaN] → −2.0.
+- All NaN, or no cycles at all → 0.
+
+## 11. `test_jam_force_values`
+
+**Goal.** The sideways-force cost of one cycle is free up to 15 N and then
+−2 · ((‖Fx, Fy‖ − 15) / 20)².
+
+**Expected.** 8 N → 0, 15 N → 0, 30 N → −1.125.
+
+## 12. `test_jam_force_mean_over_cycles`
+
+**Goal.** The jam force term is the mean of the per-cycle costs over the step's cycles.
+Non-finite cycles are left out of the mean.
+
+**Expected.**
+- [30, 0] N → −0.5625.
+- [30, NaN] → −1.125.
+- All NaN → 0.
+
+## 13. `test_jam_torque_values`
+
+**Goal.** The tilting-torque cost has the same shape as the force cost: free up to 1.5 N·m, then
+−2 · ((‖τx, τy‖ − 1.5) / 2)².
+
+**Expected.** 0.8 N·m → 0, 2.5 N·m → −0.5, 3.5 N·m → −2.0.
+
 ## Does not prove
 
-- That the env uses this function for the reward. The env computes Φ through it, but the
-  progress term itself is only exercised by the with-body tests in test_insertion_env.md.
+- That the env wires these formulas into its reward correctly. The formulas have body-free
+  tests here. The env wiring (no `force` term, the progress total over a real episode that ends
+  in an abort) is covered by `test_reward_v1_terms_and_summary` in test_insertion_env.md.
 - Behaviour past the seat. The depth term is linear, so depth beyond the seat keeps raising Φ
   above 0; no case checks that region.
+- That the free levels (25 N, 15 N, 1.5 N·m) are the right values; these tests only check that
+  the code applies them.

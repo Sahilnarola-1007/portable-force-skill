@@ -12,7 +12,8 @@ Outputs, all in --out-dir (default ~/kinova_learning/runs/train/<timestamp>):
                     'overload' or 'lateral' or had a peak |F| above FORCE_TRACE_PEAK_N, at
                     most FORCE_TRACE_PER_WINDOW in each FORCE_TRACE_WINDOW_STEPS timesteps;
                     N is the episode column of episodes.csv
-  tb/               TensorBoard logs
+  tb/               TensorBoard logs: the library's own, plus episode/* with one point per
+                    finished training episode (x-axis = timesteps)
   checkpoints/      a model every --checkpoint-every environment steps
   final_model.zip   the model after --steps environment steps
 
@@ -44,13 +45,14 @@ import stable_baselines3
 import torch
 from stable_baselines3 import SAC
 from stable_baselines3.common.callbacks import BaseCallback, CallbackList, CheckpointCallback
+from stable_baselines3.common.logger import TensorBoardOutputFormat
 
 # This package: the observation/action contract, the list of available robot bodies, and the
-# insertion environment together with the discount factor its reward was designed for.
+# insertion environment together with its reward version and its list of termination reasons.
 from portable_force_skill import contract as C
 from portable_force_skill.bodies import BODIES
 from portable_force_skill.curriculum import CurriculumLevels
-from portable_force_skill.envs.insertion import GAMMA, InsertionEnv
+from portable_force_skill.envs.insertion import REWARD_VERSION, TERMINATIONS, InsertionEnv
 
 # The scripted centering policy used for the demonstrations. It lives beside this script in
 # scripts/, which Python puts first on the import path when this file is run; importing it
@@ -60,11 +62,12 @@ from baseline_centering import centering_action
 # The root folder of this repository (one level above scripts/). Used to record its git state.
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# The SAC discount. Reward v0's progress term is potential-based shaping with the same factor;
-# with any other discount the shaping no longer leaves the optimal policy unchanged.
+# The SAC discount factor. The reward does not use it (reward v1's progress term has no
+# discount in it), so it can be changed without touching the environment.
 SAC_GAMMA = 0.99
-# Stop at once if the two discount factors ever drift apart.
-assert SAC_GAMMA == GAMMA, f'SAC gamma {SAC_GAMMA} != reward-shaping GAMMA {GAMMA}'
+
+# TensorBoard: rolling success rate and termination shares over this many training episodes.
+TB_ROLLING_EPISODES = 100
 
 # Force traces: save the per-cycle trace of at most FORCE_TRACE_PER_WINDOW training episodes
 # in each window of FORCE_TRACE_WINDOW_STEPS timesteps (window = timesteps // this) ...
@@ -167,6 +170,8 @@ class EpisodeCsv(BaseCallback):
             'length_steps': s['length_steps'],
             'length_s': s['length_s'],
             'mean_f_des_N': s['mean_f_des_N'],
+            # Mean f_n over the cycles in CONTACT or later [N]; NaN if contact was never reached.
+            'mean_fn_contact_N': s['mean_fn_contact_N'],
             # Highest phase reached (0 APPROACH, 1 CONTACT, 2 INSERT, 3 SEATED).
             'max_phase': s['max_phase'],
             # Where the episode ended: TRUE distance of the tip from the socket axis [mm],
@@ -211,6 +216,79 @@ class EpisodeCsv(BaseCallback):
     def _on_training_end(self):
         if self.file is not None:
             self.file.close()
+
+
+# A training callback that writes one TensorBoard point per finished training episode, under
+# episode/*, with the timestep count as the x-axis.
+#
+# Why it writes straight to the library's own TensorBoard writer instead of using
+# logger.record(): logger.record() keeps only the last value of each name until the library
+# writes its log, which SAC does only every 4 episodes (log_interval), so most episodes would be
+# lost. Calling logger.dump() here instead would also write and clear the library's own
+# train/* values at the wrong moments. Writing to the same writer keeps everything in one
+# TensorBoard run and drops no episode.
+class EpisodeTensorBoard(BaseCallback):
+    """Writes episode/* scalars to TensorBoard for every finished training episode."""
+
+    def __init__(self, window=TB_ROLLING_EPISODES):
+        super().__init__()
+        self.writer = None
+        # Outcomes of the last `window` episodes, for the rolling rates.
+        self.recent = collections.deque(maxlen=window)
+        # Termination reasons that get a rolling-share curve. 'success' is left out: its
+        # share is already the rolling success rate.
+        self.reasons = [r for r in TERMINATIONS if r != 'success'] + ['time_limit']
+
+    # Finds the library's TensorBoard writer. The library sets up its logger inside learn(),
+    # before this is called, so it exists by now.
+    def _on_training_start(self):
+        for fmt in self.logger.output_formats:
+            if isinstance(fmt, TensorBoardOutputFormat):
+                self.writer = fmt.writer
+                break
+        if self.writer is None:
+            raise RuntimeError('EpisodeTensorBoard: the model has no TensorBoard log '
+                               '(tensorboard_log not set)')
+
+    # Called after every step. Only the step that ends an episode carries 'episode_summary'.
+    def _on_step(self):
+        for info in self.locals['infos']:
+            s = info.get('episode_summary')
+            if s is None:
+                continue
+            totals = s['reward_totals']
+            self.recent.append(s['termination'])
+            n = len(self.recent)
+            values = {
+                # Same return as the episodes.csv column: the sum of all reward terms.
+                'return': sum(totals.values()),
+                'success': float(s['termination'] == 'success'),
+                'mean_f_des_N': s['mean_f_des_N'],
+                # NaN when the episode never reached contact; TensorBoard leaves a gap.
+                'mean_fn_contact_N': s['mean_fn_contact_N'],
+                'peak_f_n_N': s['peak_f_n_N'],
+                'peak_F_lat_N': s['peak_F_lat_N'],
+                'length_s': s['length_s'],
+                'difficulty': s['difficulty'],
+                'max_phase': s['max_phase'],
+                f'rolling{self.recent.maxlen}_success_rate':
+                    sum(t == 'success' for t in self.recent) / n,
+            }
+            # One curve per reward term, e.g. r_progress.
+            values.update({f'r_{k}': v for k, v in totals.items()})
+            # Share of each termination reason among the last episodes; written on every
+            # episode (0 when absent), so each curve has a point at every episode.
+            for r in self.reasons:
+                values[f'rolling{self.recent.maxlen}_{r}'] = sum(t == r for t in self.recent) / n
+            for k, v in values.items():
+                self.writer.add_scalar(f'episode/{k}', float(v), self.num_timesteps)
+        return True
+
+    # The library does not close its writer at the end of learn(), so it is still open here;
+    # flush it so the last episodes are on disk.
+    def _on_training_end(self):
+        if self.writer is not None:
+            self.writer.flush()
 
 
 # A training callback that saves the per-cycle force trace of training episodes with a large
@@ -414,8 +492,6 @@ def main():
         env.set_difficulty(levels.difficulty)
     model = SAC('MlpPolicy', env, gamma=SAC_GAMMA, seed=args.seed,
                 tensorboard_log=os.path.join(out_dir, 'tb'), verbose=0)
-    # Checks that SAC really uses the discount the reward was designed for.
-    assert model.gamma == GAMMA
 
     # Demonstrations go into the replay buffer before training. learn() later resets the env
     # with the seed SAC stored when it was built, so the training episodes are the same
@@ -431,6 +507,8 @@ def main():
         out_dir=out_dir,
         algorithm='SAC',
         policy='MlpPolicy',
+        # Which version of the environment's reward this run was trained with.
+        reward_version=REWARD_VERSION,
         sac=dict(gamma=model.gamma, learning_rate=model.learning_rate,
                  buffer_size=model.buffer_size, learning_starts=model.learning_starts,
                  batch_size=model.batch_size, tau=model.tau, train_freq=model.train_freq.frequency,
@@ -467,11 +545,13 @@ def main():
     env.set_force_trace(True)
 
     # The callbacks that run during training: periodic model checkpoints, the per-episode CSV,
-    # the force traces, the speed printout, and the curriculum when it is on.
+    # the per-episode TensorBoard points, the force traces, the speed printout, and the
+    # curriculum when it is on.
     callback_list = [
         CheckpointCallback(save_freq=args.checkpoint_every,
                            save_path=os.path.join(out_dir, 'checkpoints'), name_prefix='sac'),
         EpisodeCsv(os.path.join(out_dir, 'episodes.csv')),
+        EpisodeTensorBoard(),
         ForceTraces(os.path.join(out_dir, 'force_traces'), env.body.dt_s),
         WallClock(),
     ]

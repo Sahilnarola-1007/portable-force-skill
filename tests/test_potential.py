@@ -1,4 +1,6 @@
-"""The reward's progress potential, potential(), on hand-placed tip poses. Needs no body.
+"""The reward's progress potential, potential(), and the per-step reward formulas
+(progress_reward, peak_penalty, jam_force_penalty, jam_torque_penalty), on hand-picked values.
+Needs no body.
 
 See test_potential.md for what each test proves and what it does not.
 """
@@ -7,10 +9,13 @@ import math
 
 import pytest
 
-from portable_force_skill.envs.insertion import PHI_DEPTH_M, PHI_LATERAL_M, potential
+from portable_force_skill.envs.insertion import (PHI_DEPTH_M, PHI_LATERAL_M, jam_force_penalty,
+                                                  jam_torque_penalty, peak_penalty, potential,
+                                                  progress_reward)
 
 # A plug's seat depth [m]; the potential does not depend on the plug type.
 SEAT_M = 0.0104
+NAN = float('nan')
 
 
 def test_seated_on_axis_is_zero():
@@ -40,3 +45,75 @@ def test_terms_add():
     x, y, depth = 0.0023, -0.0041, -0.0350
     expected = -(math.hypot(x, y) / PHI_LATERAL_M + (SEAT_M - depth) / PHI_DEPTH_M)
     assert potential((x, y, depth), SEAT_M) == pytest.approx(expected, rel=1e-12)
+
+
+# ── progress term ─────────────────────────────────────────────────────────────
+
+def test_progress_standing_still_is_zero():
+    # No movement between two steps: no reward at all (reward v0 paid +0.05 * |Phi| here).
+    assert progress_reward(-1.34, -1.34) == 0.0
+
+
+def test_progress_one_mm_closer():
+    # 1 mm closer to the socket axis, same depth: Phi rises by 0.1, times 5.
+    before = potential((0.003, 0.0, -0.020), SEAT_M)
+    after = potential((0.002, 0.0, -0.020), SEAT_M)
+    assert progress_reward(after, before) == pytest.approx(0.5, abs=1e-12)
+
+
+def test_progress_sums_to_end_minus_start():
+    # Over several steps the terms add up to 5 * (Phi_end - Phi_start), whatever the path.
+    tips = [(0.004, 0.001, -0.030), (0.002, -0.001, -0.025), (0.003, 0.0, -0.010),
+            (0.0005, 0.0, 0.002)]
+    phis = [potential(t, SEAT_M) for t in tips]
+    total = sum(progress_reward(phis[i + 1], phis[i]) for i in range(3))
+    assert total == pytest.approx(5.0 * (phis[-1] - phis[0]), rel=1e-12)
+
+
+def test_progress_last_step_uses_real_phi():
+    # The step that ends an episode, with no movement in it: the env passes the real Phi, so
+    # the term is 0. Reward v0 put Phi_now = 0 here and paid +5 * |Phi| on every abort.
+    phi = potential((0.025, 0.0, -0.010), SEAT_M)
+    assert phi < -2.0
+    assert progress_reward(phi, phi) == 0.0
+    assert progress_reward(0.0, phi) == pytest.approx(5.0 * abs(phi))   # what v0 paid
+
+
+# ── peak force term ──────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize('f_n, expected', [(20.0, 0.0), (25.0, 0.0), (45.0, -2.0),
+                                           (50.0, -3.125)])
+def test_peak_values(f_n, expected):
+    # Free up to 25 N; above it -2 * ((f_n - 25) / 20)^2.
+    assert peak_penalty([f_n]) == pytest.approx(expected, abs=1e-12)
+
+
+def test_peak_takes_largest_finite():
+    # The step's largest finite f_n counts; NaN cycles are skipped, and a step with no finite
+    # f_n costs nothing.
+    assert peak_penalty([3.0, 45.0, 10.0]) == pytest.approx(-2.0, abs=1e-12)
+    assert peak_penalty([NAN, 45.0, NAN]) == pytest.approx(-2.0, abs=1e-12)
+    assert peak_penalty([NAN, NAN]) == 0.0
+    assert peak_penalty([]) == 0.0
+
+
+# ── jamming terms ────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize('F_lat, expected', [(8.0, 0.0), (15.0, 0.0), (30.0, -1.125)])
+def test_jam_force_values(F_lat, expected):
+    # Free up to 15 N; above it -2 * ((F_lat - 15) / 20)^2.
+    assert jam_force_penalty([F_lat]) == pytest.approx(expected, abs=1e-12)
+
+
+def test_jam_force_mean_over_cycles():
+    # The per-cycle cost is averaged over the step's cycles: one cycle at 30 N and one at 0 N
+    # cost half of 1.125. NaN cycles are left out of the mean; none finite costs nothing.
+    assert jam_force_penalty([30.0, 0.0]) == pytest.approx(-0.5625, abs=1e-12)
+    assert jam_force_penalty([30.0, NAN]) == pytest.approx(-1.125, abs=1e-12)
+    assert jam_force_penalty([NAN, NAN]) == 0.0
+
+
+@pytest.mark.parametrize('tau_lat, expected', [(0.8, 0.0), (2.5, -0.5), (3.5, -2.0)])
+def test_jam_torque_values(tau_lat, expected):
+    # Free up to 1.5 N.m; above it -2 * ((tau_lat - 1.5) / 2)^2.
+    assert jam_torque_penalty([tau_lat]) == pytest.approx(expected, abs=1e-12)
