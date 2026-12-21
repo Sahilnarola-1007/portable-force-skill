@@ -9,9 +9,10 @@ import math
 
 import pytest
 
-from portable_force_skill.envs.insertion import (PHI_DEPTH_M, PHI_LATERAL_M, jam_force_penalty,
-                                                  jam_torque_penalty, peak_penalty, potential,
-                                                  progress_reward)
+from portable_force_skill.envs.insertion import (PHI_DEPTH_M, PHI_LATERAL_M, is_sim_glitch,
+                                                  jam_force_penalty, jam_torque_penalty,
+                                                  peak_penalty, potential, progress_reward,
+                                                  terminal_reward)
 
 # A plug's seat depth [m]; the potential does not depend on the plug type.
 SEAT_M = 0.0104
@@ -161,3 +162,30 @@ def test_episode_635_abort_step():
     assert jam_f == pytest.approx(-0.5625, abs=1e-12)
     assert jam_tau == pytest.approx(-1.0, abs=1e-12)
     assert total > -2.1
+
+
+# ── simulator glitch and terminal reward ─────────────────────────────────────
+
+@pytest.mark.parametrize('F, f_n, expected', [
+    ([278.0], [], False),          # largest real impact of run 2026-12-15_035511 (episode 802)
+    ([999.9], [], False),          # just below the 1000 N limit
+    ([1000.1], [], True),          # just above it
+    ([0.0, 8479.5], [], True),     # episode 635: one quiet cycle, then the bad reading
+    ([], [-1500.0], True),         # f_n counts too, whatever its sign
+    ([NAN, 50.0], [], False),      # NaN is skipped (the 'nan' abort owns it)
+])
+def test_sim_glitch_threshold(F, f_n, expected):
+    # |F| or f_n above 1000 N in size on any cycle marks the step as a simulator glitch.
+    assert is_sim_glitch(F, f_n) is expected
+
+
+@pytest.mark.parametrize('reason, expected', [
+    ('success', 100.0),
+    (None, 0.0),                   # episode goes on, or ends by time-out
+    ('sim_glitch', 0.0),           # ends the episode without the abort penalty
+    ('overload', -50.0),
+    ('off_axis', -50.0),
+    ('nan', -50.0),
+])
+def test_terminal_reward(reason, expected):
+    assert terminal_reward(reason) == expected

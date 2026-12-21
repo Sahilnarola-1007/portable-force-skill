@@ -1,8 +1,9 @@
 # test_potential
 
 Tests for the reward's progress potential `potential()` and the per-step reward formulas in
-`portable_force_skill.envs.insertion`: `progress_reward`, `peak_penalty`, `jam_force_penalty` and
-`jam_torque_penalty`. They use hand-picked values and need no body, so they also run in CI.
+`portable_force_skill.envs.insertion`: `progress_reward`, `peak_penalty`, `jam_force_penalty`,
+`jam_torque_penalty`, `is_sim_glitch` and `terminal_reward`. They use hand-picked values and need
+no body, so they also run in CI.
 
 The potential, in metres, TRUE frame:
 
@@ -142,6 +143,34 @@ step; that one value spoiled the critic for the rest of the run.
 (34.7 N is below the cap, so unchanged), jam force −0.5625 and jam torque −1.0; their sum is above
 −2.1. The test prints the three terms and their sum.
 
+## 18. `test_sim_glitch_threshold`
+
+**Goal.** `is_sim_glitch` flags a step when any finite |F| (size of the TOOL-frame force) or f_n of
+its cycles is above `SIM_GLITCH_N` (1000 N) in size, and skips non-finite values.
+
+**Why.** In training run 2026-12-15_035511 the largest real impact in 2,820 episodes was 278 N
+(episode 802). Episode 635 read 8,480 N |F| on one 1 ms cycle: the contact solver broke down, the
+policy did not cause it. Such a step ends the episode as `sim_glitch` without the −50 abort. NaN
+readings belong to the `nan` abort, not to this check.
+
+**Expected.**
+- |F| [278] N (episode 802) → False.
+- |F| [999.9] N → False; [1000.1] N → True.
+- |F| [0, 8479.5] N (episode 635: one quiet cycle, then the bad reading) → True.
+- f_n [−1500] N → True: the size counts, not the sign.
+- |F| [NaN, 50] N → False.
+
+## 19. `test_terminal_reward`
+
+**Goal.** The one-off reward on the step that ends an episode depends on the termination reason
+alone.
+
+**Why.** A simulator glitch (episode 635) must end the episode without charging the policy the
+abort penalty; every real abort still costs −50.
+
+**Expected.** `success` → +100; `None` (no termination, or a time-out) → 0; `sim_glitch` → 0;
+`overload`, `off_axis`, `nan` → −50.
+
 ## Does not prove
 
 - That the env wires these formulas into its reward correctly. The formulas have body-free
@@ -155,3 +184,8 @@ step; that one value spoiled the critic for the rest of the run.
   two against each other.
 - What the real episode 635 step looked like cycle by cycle; the regression case keeps only the
   quiet cycle and the bad reading.
+- That the env wires `is_sim_glitch` into `step()` correctly (the per-cycle |F| list, the
+  override of a body abort or a success, `terminated` set). No body test covers it, since a
+  solver glitch cannot be produced on demand.
+- That 1000 N is the right limit; it only sits well above the largest real impact seen (278 N)
+  and well below the glitch reading (8,480 N).

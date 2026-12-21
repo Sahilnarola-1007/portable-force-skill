@@ -48,9 +48,15 @@ SUCCESS_FN_MIN_N = 2.0            # ... f_n (GIVEN +z, positive = pressing) at l
 SEAT_HOLD_CYCLES = 200            # ... for this many consecutive cycles (0.2 s)
 OVERLAP_ABORT_M = 0.0002          # plug-socket penetration that means the solver broke down
 OFF_AXIS_ABORT_M = 0.020          # TRUE lateral distance beyond this ends the episode
+# Force readings that cannot be real. In training run 2026-12-15_035511 the largest real impact
+# in 2,820 episodes was 278 N (episode 802). Episode 635 read 8,480 N |F| (7,686 N of it
+# sideways) on one 1 ms cycle: the contact solver broke down for a moment, the policy did not
+# cause it. A step with such a reading ends the episode as 'sim_glitch', with no -50 abort
+# penalty, so the policy is not punished for a simulator fault.
+SIM_GLITCH_N = 1000.0             # [N] any |F| or f_n above this is not physical here
 
 # Reward v1, per policy step. Written into each training run's config.json.
-REWARD_VERSION = 'v1.1'
+REWARD_VERSION = 'v1.2'
 #
 # Progress term: W_PROGRESS * (Phi_now - Phi_prev), with Phi from potential() worked out from
 # the real tip position on every step, the step that ends the episode included. Over a whole
@@ -85,7 +91,9 @@ JAM_FREE_NM = 1.5
 # 7,686 N sideways on one cycle; squared by the jam term, that gave a reward of about -147,000
 # on a single step, and that one value spoiled the critic for the rest of the run. A reading
 # above an abort limit already ends the episode with R_ABORT (-50), which is the price of
-# going there, so the shaping terms stop growing at the abort limit.
+# going there, so the shaping terms stop growing at the abort limit. (Above SIM_GLITCH_N the
+# reading is treated as a simulator fault instead: the episode ends as 'sim_glitch' with a
+# terminal reward of 0, not R_ABORT.)
 # The first two caps must stay equal to the adapter's abort limits (kForceOverloadN and
 # kLateralOverloadN in kinova_lowlevel's LoopConstants.hpp); if either limit changes, change
 # the cap with it.
@@ -105,7 +113,8 @@ PHI_DEPTH_M = 0.10                # [m] (seat - TRUE depth) per unit of potentia
 REWARD_SCALE_F = 20.0             # [N]
 REWARD_SCALE_TAU = 2.0            # [N.m]
 
-TERMINATIONS = ('success', 'overload', 'lateral', 'hold', 'gap', 'nan', 'overlap', 'off_axis')
+TERMINATIONS = ('success', 'overload', 'lateral', 'hold', 'gap', 'nan', 'overlap', 'off_axis',
+                'sim_glitch')
 
 _CONTACT = C.PHASES.index('CONTACT')
 _SEATED = C.PHASES.index('SEATED')
@@ -202,6 +211,32 @@ def jam_torque_penalty(tau_lat_cycles):
     """
     return -W_JAM_TAU * _mean_excess_sq(tau_lat_cycles, JAM_FREE_NM, REWARD_SCALE_TAU,
                                         JAM_CAP_NM)
+
+
+def is_sim_glitch(F_cycles, f_n_cycles):
+    """True when some control cycle of one policy step read a force no real contact could give.
+
+    F_cycles: |F| [N] of each control cycle of the step, the size of the TOOL-frame force.
+    f_n_cycles: f_n [N] of each control cycle, along GIVEN +z, positive = pressing.
+    True if any finite value in either list is larger than SIM_GLITCH_N in size (either sign).
+    Non-finite values are skipped here; the 'nan' abort deals with them.
+    """
+    return any(abs(v) > SIM_GLITCH_N for v in _finite(F_cycles) + _finite(f_n_cycles))
+
+
+def terminal_reward(reason):
+    """One-off reward on the step that ends an episode, from its termination reason.
+
+    reason: one of TERMINATIONS, or None while the episode goes on (a time-out also passes
+    None, since it is not a termination). Success pays R_SUCCESS. A simulator glitch pays 0:
+    the episode ends, but the policy is not charged for it. Every other reason is an abort and
+    costs R_ABORT.
+    """
+    if reason == 'success':
+        return R_SUCCESS
+    if reason is None or reason == 'sim_glitch':
+        return 0.0
+    return R_ABORT
 
 
 def _rot(axis, a):
@@ -474,7 +509,9 @@ class InsertionEnv(gym.Env):
         reason = res.abort if res.abort is not None else ('success' if res.stopped else None)
 
         peak_F = 0.0                     # largest |F| in this step, for logging only [N]
-        # Per-cycle values of this step, for the peak and jamming reward terms.
+        # Per-cycle values of this step, for the peak and jamming reward terms and the
+        # simulator-glitch check.
+        F_cycles = []                    # |F| [N], size of the TOOL-frame force
         f_n_cycles = []                  # f_n [N], along GIVEN +z, positive = pressing
         F_lat_cycles = []                # ||Fx, Fy|| [N], TOOL frame
         tau_lat_cycles = []              # ||tx, ty|| [N.m], TOOL frame
@@ -493,6 +530,7 @@ class InsertionEnv(gym.Env):
             self.peak_F_lat = max(self.peak_F_lat, F_lat)
             if self._trace is not None:
                 self._trace_row(rec, tip_true)
+            F_cycles.append(F)
             f_n_cycles.append(rec.f_n)
             F_lat_cycles.append(F_lat)
             tau_lat_cycles.append(float(np.hypot(w[3], w[4])))
@@ -513,6 +551,13 @@ class InsertionEnv(gym.Env):
         if reason is None and max_lat > OFF_AXIS_ABORT_M:
             reason = 'off_axis'
 
+        # Simulator glitch: some cycle of this step read a force no real contact could give.
+        # It replaces any other reason on this step, a body abort or a success included,
+        # because nothing measured on this step can be trusted. The episode still ends (so
+        # the learner does not look past this step), but without the abort penalty.
+        if is_sim_glitch(F_cycles, f_n_cycles):
+            reason = 'sim_glitch'
+
         self.steps += 1
         self.sum_f_des += f_des
         self.peak_F = max(self.peak_F, peak_F)
@@ -531,8 +576,7 @@ class InsertionEnv(gym.Env):
             'roughness': 0.0 if self.a_prev is None
             else -W_ROUGH * float(np.sum((a - self.a_prev) ** 2)),
             'time': -W_TIME,
-            'terminal': (R_SUCCESS if reason == 'success'
-                         else R_ABORT if terminated else 0.0),
+            'terminal': terminal_reward(reason),
         }
         for key, v in terms.items():
             if not math.isfinite(v):
