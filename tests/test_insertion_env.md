@@ -34,9 +34,12 @@ conditions together on every cycle of a 0.2 s hold: TRUE depth ≥ seat − 1 mm
 distance of the tip from the socket axis ≤ 2 mm, and f_n ≥ 2 N (pressing). The episode
 summary's final lateral distance must be ≤ 2 mm and its final f_n ≥ 2 N. The episode reaches
 contact, so the summary's `mean_fn_contact_N` (mean f_n over the cycles in CONTACT or later)
-must be a finite number. The printed lines (`pytest -s`) give the seat time, peak |F|, peak
-f_n, final lateral distance, final f_n, highest phase, mean f_n in contact and the per-term
-reward totals.
+must be a finite number. The scripted controller never commands a rotation, so the summary's
+`max_tilt_deg` (largest angle between the tool's z axis and GIVEN +z, reset included) must be
+below 6°, and `touched` must be True, since the plug reaches the socket; the tilt cost and the
+tilt abort must not get in the way of a plain straight-down seat. The printed lines
+(`pytest -s`) give the seat time, peak |F|, peak f_n, final lateral distance, final f_n, highest
+phase, mean f_n in contact, the per-term reward totals, and the largest and final tilt.
 
 **Does not prove.** Anything about contact handling on the way in: at 1.5 mm clearance and an
 aligned start the prongs drop in without touching the hole walls. The only contact is the plug
@@ -105,7 +108,8 @@ agree, and the test would still pass.
 
 **Pass.**
 - Every step's `reward_terms` has exactly the terms `progress`, `peak`, `jam_force`,
-  `jam_torque`, `roughness`, `time` and `terminal`, so there is no `force` term.
+  `jam_torque`, `tilt`, `roughness`, `time` and `terminal`, so there is no `force` term.
+  (`tilt` was added to this set with the tilt term; it is the only change to this test.)
 - The episode ends `off_axis`.
 - The summary has `mean_fn_contact_N`, and it is NaN because contact was never reached.
 - Φ_end < −2.0, so a refund of 5 · |Φ_end| (more than 10) would be easy to see.
@@ -118,7 +122,36 @@ has no contact, so they stay 0. Their formulas are tested without the body in te
 It also does not check `mean_fn_contact_N` on an episode with contact; test 2 only checks
 that it is finite there.
 
-## 6. `test_difficulty_zero_removes_frame_error`
+## 6. `test_rotation_in_air_aborts_tilt`
+
+**Goal.** Tilting the plug in the air ends the episode with reason `tilt` once the tilt passes
+the air abort level (10°), and the tilt term is in every step's reward.
+
+**Why.** The tool turns about its tip, so a pure rotation moves the tip nowhere and changes no
+other reward term. Without the tilt term and abort, a policy could tilt the plug as far as it
+liked; one training run ended hundreds of episodes with the plug lying on the socket face.
+
+**Setup.** As test 4 (nema3 plug, f_des 0, so no descent), but with no sideways speed; instead
+wx at the policy's largest command: normalised action +1 on the `wx` channel, which the contract maps to
+`OMEGA_MAX` = 0.3 rad/s about GIVEN x. All other channels 0. The test first checks that the
+action mapping gives exactly f_des 0, wx = 0.3 rad/s and nothing else.
+
+**Pass.**
+- Every step's `reward_terms` has a `tilt` entry.
+- The episode terminates (not truncates) with reason `tilt` within 30 policy steps. At
+  0.3 rad/s, 10° takes about 0.58 s, about 18 steps, plus the servo's lag.
+- The summary's `touched` is False: the plug never reached CONTACT, so the air limits applied.
+- The summary's `max_tilt_deg` is at least 10°.
+
+The printed line gives the step count, the largest and final tilt, `touched` and the
+episode's tilt-term total.
+
+**Does not prove.** The touched regime (free 20°, abort 30°), the `touched` latch staying on
+after contact is lost, or the order of the `tilt` abort against a body abort, a success or
+`off_axis` on the same step; this episode exercises none of them. Nor that wy tilts the same
+way; only wx is commanded.
+
+## 7. `test_difficulty_zero_removes_frame_error`
 
 **Goal.** At difficulty 0 there is no GIVEN-frame error at all: the body is told exactly where
 the socket is.
@@ -128,7 +161,7 @@ the socket is.
 **Pass.** On every reset, the drawn position, yaw and tilt errors are exactly 0, the GIVEN
 origin and rotation equal the TRUE ones exactly, and the episode draw records difficulty 0.
 
-## 7. `test_difficulty_scales_only_frame_error`
+## 8. `test_difficulty_scales_only_frame_error`
 
 **Goal.** The difficulty scales the GIVEN-frame error and nothing else, and the default is the
 full ranges.
@@ -146,7 +179,7 @@ difficulty 1.0, then difficulty 0.5.
 **Does not prove.** That the halved draw is uniform over the halved range; that follows from
 scaling a uniform draw, and is not sampled here.
 
-## 8. `test_difficulty_in_summary`
+## 9. `test_difficulty_in_summary`
 
 **Goal.** The difficulty an episode was played at reaches the episode summary (and from there
 the training CSV).
@@ -156,7 +189,7 @@ ends.
 
 **Pass.** The summary's `difficulty` is 0.25.
 
-## 9. `test_force_trace_matches_summary`
+## 10. `test_force_trace_matches_summary`
 
 **Goal.** With the force trace on, the episode's last step carries one trace row per control
 cycle, consistent with the episode summary; with it off, no trace is attached.
@@ -179,12 +212,12 @@ a second episode; then trace off and a third episode; then trace on again and a 
 trace arrays past one episode plus one policy step; neither is reached here. The per-window
 quota itself lives in `scripts/train_sac.py` and is not tested here.
 
-## 10. `test_set_difficulty_rejects_out_of_range`
+## 11. `test_set_difficulty_rejects_out_of_range`
 
 **Goal.** Only values in [0, 1] are accepted: −0.1, 1.1 and NaN each raise `ValueError`, and
 leave the difficulty at its previous value.
 
-## 11. `test_gymnasium_check_env`
+## 12. `test_gymnasium_check_env`
 
 **Goal.** gymnasium's own checker accepts the env: spaces, reset/step signatures and return
 types, and reset determinism under a seed. The render check is skipped (no render modes). The

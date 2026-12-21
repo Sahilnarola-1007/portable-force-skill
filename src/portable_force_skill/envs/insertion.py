@@ -13,7 +13,8 @@ Two kinds of quantity, kept apart on purpose:
 
 Success needs three things on every cycle of a 0.2 s hold: the TRUE depth reaches the seat,
 the plug axis is over the socket axis (TRUE lateral distance), and the plug presses on the
-socket (f_n). An episode also ends if the tip wanders too far sideways from the socket axis.
+socket (f_n). An episode also ends if the tip wanders too far sideways from the socket axis,
+or if the plug tilts too far from the GIVEN insertion axis.
 
 Frames. BASE = the body's world frame. Socket frames have their origin at the centre of the
 socket face, +z INTO the socket. TRUE = where the socket is; GIVEN = where the body is told it
@@ -56,7 +57,7 @@ OFF_AXIS_ABORT_M = 0.020          # TRUE lateral distance beyond this ends the e
 SIM_GLITCH_N = 1000.0             # [N] any |F| or f_n above this is not physical here
 
 # Reward v1, per policy step. Written into each training run's config.json.
-REWARD_VERSION = 'v1.2'
+REWARD_VERSION = 'v1.3'
 #
 # Progress term: W_PROGRESS * (Phi_now - Phi_prev), with Phi from potential() worked out from
 # the real tip position on every step, the step that ends the episode included. Over a whole
@@ -113,8 +114,32 @@ PHI_DEPTH_M = 0.10                # [m] (seat - TRUE depth) per unit of potentia
 REWARD_SCALE_F = 20.0             # [N]
 REWARD_SCALE_TAU = 2.0            # [N.m]
 
+# Tilt of the plug: the angle between the tool's z axis and the GIVEN +z axis (the insertion
+# direction the body was told), worked out from the rotation columns in the observation.
+# Turning about GIVEN z (yaw) is not tilt and costs nothing.
+# Why: in training run 2026-12-15_035511 the wx, wy commands tilted the plug with nothing to
+# stop it. In the 50 saved force traces it passed 15 deg after a median of 1.6 s and touched
+# the socket at a median of 44 deg; 647 episodes ended with the plug lying on the face
+# (60-115 deg). The tool turns about the tip, so tilting moved the tip nowhere, changed no
+# reward term, and the critic had no signal against it.
+# Two regimes. In the air, tilt is free up to what the episode can start with, then costs more
+# and more up to an abort. After the plug has first touched the socket, it may tilt much more,
+# so the policy can lean a prong into its slot as a person would; the abort there still stops
+# the plug lying on the face. Between the free level and the abort the cost grows with the
+# square of the excess, reaching -W_TILT at the abort.
+# [deg] Free tilt in the air. The TRUE socket axis is at most about 4.2 deg from the GIVEN axis
+# (up to 3 deg about each of x and y, combined), so a plug lined up with the real socket is
+# inside the free zone. The start (up to 2 deg per axis on top of that) can reach about 6 deg
+# (2.5 % of resets at difficulty 1); that costs about -0.002 per step until the plug
+# straightens.
+TILT_FREE_AIR_DEG = 5.0
+TILT_ABORT_AIR_DEG = 10.0         # [deg] above this in the air the episode ends as 'tilt'
+TILT_FREE_CONTACT_DEG = 20.0      # [deg] after the first touch: room to tilt a prong into a slot
+TILT_ABORT_CONTACT_DEG = 30.0     # [deg] after the first touch; still stops lying on the face
+W_TILT = 0.05
+
 TERMINATIONS = ('success', 'overload', 'lateral', 'hold', 'gap', 'nan', 'overlap', 'off_axis',
-                'sim_glitch')
+                'tilt', 'sim_glitch')
 
 _CONTACT = C.PHASES.index('CONTACT')
 _SEATED = C.PHASES.index('SEATED')
@@ -222,6 +247,51 @@ def is_sim_glitch(F_cycles, f_n_cycles):
     Non-finite values are skipped here; the 'nan' abort deals with them.
     """
     return any(abs(v) > SIM_GLITCH_N for v in _finite(F_cycles) + _finite(f_n_cycles))
+
+
+def tilt_deg_from_rot6(c0, c1):
+    """Tilt of the tool [deg]: angle between the tool's z axis and GIVEN +z.
+
+    c0, c1: columns 0 and 1 of R_given_tool, i.e. the tool's x and y axes written in the GIVEN
+    frame (observation elements [21:24] and [24:27], physical units, before normalising).
+    Any NaN in -> NaN out.
+    """
+    c0 = np.asarray(c0, dtype=float)
+    c1 = np.asarray(c1, dtype=float)
+    # The tool's z axis is x cross y, so the third column of R_given_tool is c0 x c1. Its
+    # GIVEN-z component is the cosine of the tilt angle. Turning about GIVEN z (yaw) leaves
+    # that component unchanged, so yaw does not count as tilt.
+    z_component = float(np.cross(c0, c1)[2])
+    if not math.isfinite(z_component):
+        return float('nan')
+    # The clip keeps rounding error (e.g. 1.0000000002) from making arccos return NaN.
+    return math.degrees(math.acos(min(1.0, max(-1.0, z_component))))
+
+
+def tilt_limits(touched):
+    """(free level, abort level) of the tilt in degrees.
+
+    touched: True once the plug has reached CONTACT at least once in the episode. Before that
+    the air limits apply; from then on the wider contact limits.
+    """
+    if touched:
+        return TILT_FREE_CONTACT_DEG, TILT_ABORT_CONTACT_DEG
+    return TILT_FREE_AIR_DEG, TILT_ABORT_AIR_DEG
+
+
+def tilt_penalty(tilt_deg, touched):
+    """Tilt term of one policy step (0 or negative).
+
+    tilt_deg: tilt at the end of the step [deg] (see tilt_deg_from_rot6). touched: see
+    tilt_limits. Free up to the free level; above it -W_TILT * (excess / band)^2, where band is
+    the gap between the free and the abort level, so the term reaches -W_TILT at the abort.
+    Tilt above the abort level costs the same as the abort level (the abort itself is charged
+    by the terminal reward). A non-finite tilt costs nothing; the 'nan' abort deals with it.
+    """
+    if not math.isfinite(tilt_deg):
+        return 0.0
+    free, abort = tilt_limits(touched)
+    return -W_TILT * (max(0.0, min(tilt_deg, abort) - free) / (abort - free)) ** 2
 
 
 def terminal_reward(reason):
@@ -463,6 +533,11 @@ class InsertionEnv(gym.Env):
         self.max_phase = int(rec.phase)
         self.final_lateral_m = self._lateral(rec.tip_base)
         self.final_f_n = rec.f_n
+        # Tilt at reset counts toward the episode's largest tilt. A NaN tilt is not kept, so
+        # the largest stays a number (NaN only if no step ever has a finite tilt).
+        tilt = self._tilt(res.obs)
+        self.final_tilt_deg = tilt
+        self.max_tilt_deg = tilt
         self.phi_prev = self._phi(rec.tip_base)
         obs = C.normalize(res.obs)
         return obs, self._step_info(self._true_depth(rec.tip_base), rec.believed_depth_m,
@@ -485,6 +560,19 @@ class InsertionEnv(gym.Env):
     def _phi(self, tip_base):
         """Progress potential of one cycle's tip position (see potential())."""
         return float(potential(self._true_tip(tip_base), self.seat))
+
+    @staticmethod
+    def _tilt(obs_physical):
+        """Tilt [deg] from an observation in physical units (before C.normalize)."""
+        rot6 = np.asarray(obs_physical, dtype=float)[C.ROT6]
+        return tilt_deg_from_rot6(rot6[:3], rot6[3:])
+
+    def _note_tilt(self, tilt):
+        """Keep the episode's last and largest tilt; a NaN tilt leaves the largest as it is."""
+        self.final_tilt_deg = tilt
+        if math.isfinite(tilt) and not (tilt <= self.max_tilt_deg):
+            # 'not (tilt <= max)' is also true when the stored max is still NaN.
+            self.max_tilt_deg = tilt
 
     def _step_info(self, true_depth, believed_depth, phase, terms, reason):
         return dict(reward_terms=terms, true_depth_m=true_depth, believed_depth_m=believed_depth,
@@ -545,11 +633,29 @@ class InsertionEnv(gym.Env):
         self.final_lateral_m = self._lateral(last.tip_base)
         self.final_f_n = last.f_n
 
+        # Has the plug touched the socket at any point in this episode (this step included)?
+        # Latched for the episode on purpose, rather than read from the current phase: the
+        # PhaseDetector drops back to APPROACH when contact is lost, and a tilted plug's contact
+        # flickers on and off. A switch on the current phase would put a plug that lifts off
+        # for a moment straight back under the tighter air limit and abort it.
+        touched = self.max_phase >= _CONTACT
+        # Tilt of the tool against GIVEN +z at the end of this step, once per step, from the
+        # observation in physical units (before normalising).
+        tilt = self._tilt(res.obs)
+        self._note_tilt(tilt)
+
         # Off-axis abort: the tip went too far sideways from the socket axis on some cycle of
         # this step. The body cannot stop part-way through a step for it, so the step runs to
         # its end first. A body abort or a success on this step takes precedence.
         if reason is None and max_lat > OFF_AXIS_ABORT_M:
             reason = 'off_axis'
+
+        # Tilt abort: the plug is tilted past the abort level of its regime (air or touched).
+        # Checked on the end of the step only. A body abort, a success or an off-axis abort on
+        # this step takes precedence. A NaN tilt fails the comparison and is left to the 'nan'
+        # abort below.
+        if reason is None and tilt > tilt_limits(touched)[1]:
+            reason = 'tilt'
 
         # Simulator glitch: some cycle of this step read a force no real contact could give.
         # It replaces any other reason on this step, a body abort or a success included,
@@ -573,6 +679,7 @@ class InsertionEnv(gym.Env):
             'peak': peak_penalty(f_n_cycles),
             'jam_force': jam_force_penalty(F_lat_cycles),
             'jam_torque': jam_torque_penalty(tau_lat_cycles),
+            'tilt': tilt_penalty(tilt, touched),
             'roughness': 0.0 if self.a_prev is None
             else -W_ROUGH * float(np.sum((a - self.a_prev) ** 2)),
             'time': -W_TIME,
@@ -624,7 +731,12 @@ class InsertionEnv(gym.Env):
             length_steps=self.steps,
             length_s=self.k * self.body.dt_s, seated_disagree_steps=self.disagree,
             max_phase=self.max_phase, final_lateral_mm=self.final_lateral_m * 1e3,
-            final_fn_N=self.final_f_n, difficulty=self.ep['difficulty'],
+            final_fn_N=self.final_f_n,
+            # Tilt of the tool against GIVEN +z [deg]: the largest over the episode (reset
+            # included) and the last one. touched: the plug reached CONTACT at least once.
+            max_tilt_deg=self.max_tilt_deg, final_tilt_deg=self.final_tilt_deg,
+            touched=bool(self.max_phase >= _CONTACT),
+            difficulty=self.ep['difficulty'],
             reward_totals=dict(self.term_totals),
             interventions=self.body.interventions())
 

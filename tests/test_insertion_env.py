@@ -1,6 +1,6 @@
 """InsertionEnv: observation contract, scripted seating, a missed socket, the off-axis abort,
-the reward v1 terms, the difficulty scale on the GIVEN-frame error, the force trace,
-gymnasium's checker.
+the reward v1 terms, the tilt abort in the air, the difficulty scale on the GIVEN-frame error,
+the force trace, gymnasium's checker.
 
 See test_insertion_env.md for what each test proves and what it does not.
 """
@@ -17,7 +17,7 @@ from portable_force_skill.bodies import available
 from portable_force_skill.contract import F_DES_MAX, POS_SCALE
 from portable_force_skill.envs.insertion import (OFF_AXIS_ABORT_M, PHI_DEPTH_M, PHI_LATERAL_M,
                                                   SUCCESS_FN_MIN_N, SUCCESS_LATERAL_M,
-                                                  W_PROGRESS, InsertionEnv)
+                                                  TILT_ABORT_AIR_DEG, W_PROGRESS, InsertionEnv)
 from portable_force_skill.tasks.plug_socket import PLUG_TYPES, nominal_plug
 
 BODY = 'kinova_gen3_7dof'
@@ -33,6 +33,8 @@ SCRIPT_F_APPROACH = 14.0          # [N]
 SCRIPT_F_SEAT = 5.0               # [N]
 SCRIPT_SWITCH_BEFORE_SEAT_M = 0.003
 MISS_MARGIN_M = 0.001             # beyond hole radius + clearance
+SCRIPT_MAX_TILT_DEG = 6.0         # [deg] largest tilt allowed in a scripted (no rotation) seat
+TILT_TEST_MAX_STEPS = 30          # the wx test must end 'tilt' within this many policy steps
 
 
 def miss_shift_m(plug_type, clearance):
@@ -105,7 +107,13 @@ def test_scripted_policy_seats(env, plug_type):
           f"{s['final_fn_N']:.3f} N, max phase {s['max_phase']}, mean f_n in contact "
           f"{s['mean_fn_contact_N']:.3f} N")
     print(f"[{plug_type}] reward totals {s['reward_totals']}")
+    print(f"[{plug_type}] max tilt {s['max_tilt_deg']:.3f} deg, final tilt "
+          f"{s['final_tilt_deg']:.3f} deg, touched {s['touched']}")
     assert s['termination'] == 'success'
+    # The scripted controller never commands a rotation, so the plug stays close to upright
+    # (within the 5 deg free level in the air plus a margin), and it does touch the socket.
+    assert s['max_tilt_deg'] < SCRIPT_MAX_TILT_DEG
+    assert s['touched'] is True
     # This episode reaches contact, so the mean pressing force in contact is a number.
     assert math.isfinite(s['mean_fn_contact_N'])
     assert s['length_s'] <= 30.0
@@ -148,7 +156,7 @@ def test_lateral_drift_aborts_off_axis(env):
     assert OFF_AXIS_ABORT_M * 1e3 < s['final_lateral_mm'] < OFF_AXIS_ABORT_M * 1e3 + 5.0
 
 
-REWARD_V1_TERMS = {'progress', 'peak', 'jam_force', 'jam_torque', 'roughness', 'time',
+REWARD_V1_TERMS = {'progress', 'peak', 'jam_force', 'jam_torque', 'tilt', 'roughness', 'time',
                    'terminal'}
 
 
@@ -186,6 +194,38 @@ def test_reward_v1_terms_and_summary(env):
     # The progress terms add up to 5 * (Phi_end - Phi_start): the last step used the real Phi.
     assert s['reward_totals']['progress'] == pytest.approx(W_PROGRESS * (phi_end - phi_start),
                                                            rel=1e-9, abs=1e-9)
+
+
+def test_rotation_in_air_aborts_tilt(env):
+    # No error anywhere, f_des 0 so the tool does not descend, and the largest wx the policy
+    # can command, through the contract's action mapping. The tool turns about its tip, so the
+    # tip stays where it is while the plug tilts, until the tilt passes the air abort level.
+    env.reset(seed=3, options={
+        'plug_type': 'nema3', 'nominal_plug': True, 'clearance_m': SCRIPT_CLEARANCE_M,
+        'kp': SCRIPT_KP, 'start_height_m': SCRIPT_START_HEIGHT_M, 'aligned': True,
+        'frame_error': False, 'tool_offset_error_m': 0.0})
+    a = np.zeros(6, dtype=np.float32)
+    a[0] = -1.0                          # f_des = 0 N
+    a[C.ACTION_NAMES.index('wx')] = 1.0  # wx at full scale
+    # Check that the mapping turns this into f_des 0 and the largest wx, nothing else.
+    _, cmd = C.action_to_command(a)
+    assert cmd[0] == 0.0 and cmd[3] == C.OMEGA_MAX
+    assert np.all(cmd[[1, 2, 4, 5]] == 0.0)
+    for _ in range(TILT_TEST_MAX_STEPS):
+        _, _, terminated, truncated, info = env.step(a)
+        assert 'tilt' in info['reward_terms']
+        if terminated or truncated:
+            break
+    assert terminated or truncated, f'no termination within {TILT_TEST_MAX_STEPS} steps'
+    s = info['episode_summary']
+    print(f"\n{s['termination']} after {s['length_steps']} steps ({s['length_s']:.3f} s), "
+          f"max tilt {s['max_tilt_deg']:.3f} deg, final tilt {s['final_tilt_deg']:.3f} deg, "
+          f"touched {s['touched']}, tilt total {s['reward_totals']['tilt']:.4f}")
+    assert terminated and not truncated
+    assert s['termination'] == 'tilt'
+    # Never touched the socket, so the air limits applied.
+    assert s['touched'] is False
+    assert s['max_tilt_deg'] >= TILT_ABORT_AIR_DEG
 
 
 DIFFICULTY_SEEDS = range(20)

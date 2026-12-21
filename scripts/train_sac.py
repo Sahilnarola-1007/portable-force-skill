@@ -174,6 +174,11 @@ class EpisodeCsv(BaseCallback):
             'mean_fn_contact_N': s['mean_fn_contact_N'],
             # Highest phase reached (0 APPROACH, 1 CONTACT, 2 INSERT, 3 SEATED).
             'max_phase': s['max_phase'],
+            # Tilt of the tool against GIVEN +z [deg]: largest over the episode and the last
+            # one; touched = 1 if the plug reached CONTACT at least once.
+            'max_tilt_deg': s['max_tilt_deg'],
+            'final_tilt_deg': s['final_tilt_deg'],
+            'touched': int(s['touched']),
             # Where the episode ended: TRUE distance of the tip from the socket axis [mm],
             # and the force along the contact normal [N], positive = pressing.
             'final_lateral_mm': s['final_lateral_mm'],
@@ -271,6 +276,7 @@ class EpisodeTensorBoard(BaseCallback):
                 'length_s': s['length_s'],
                 'difficulty': s['difficulty'],
                 'max_phase': s['max_phase'],
+                'max_tilt_deg': s['max_tilt_deg'],
                 f'rolling{self.recent.maxlen}_success_rate':
                     sum(t == 'success' for t in self.recent) / n,
             }

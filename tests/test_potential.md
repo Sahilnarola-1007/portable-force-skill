@@ -2,8 +2,8 @@
 
 Tests for the reward's progress potential `potential()` and the per-step reward formulas in
 `portable_force_skill.envs.insertion`: `progress_reward`, `peak_penalty`, `jam_force_penalty`,
-`jam_torque_penalty`, `is_sim_glitch` and `terminal_reward`. They use hand-picked values and need
-no body, so they also run in CI.
+`jam_torque_penalty`, `is_sim_glitch`, `terminal_reward`, `tilt_deg_from_rot6` and
+`tilt_penalty`. They use hand-picked values and need no body, so they also run in CI.
 
 The potential, in metres, TRUE frame:
 
@@ -171,6 +171,58 @@ abort penalty; every real abort still costs −50.
 **Expected.** `success` → +100; `None` (no termination, or a time-out) → 0; `sim_glitch` → 0;
 `overload`, `off_axis`, `nan` → −50.
 
+## 20. `test_tilt_deg_from_rot6` (one case per rotation)
+
+**Goal.** `tilt_deg_from_rot6(c0, c1)` gives the angle between the tool's z axis and GIVEN +z, from
+columns 0 and 1 of R_given_tool (observation elements [21:24] and [24:27]). The tool's z axis is
+c0 × c1; the tilt is the arc cosine of its GIVEN-z component.
+
+**Why.** The tilt cost and the tilt abort read the tilt from the observation the body builds, so
+the angle must come out right for the column layout the body uses, and turning about GIVEN z must
+not count.
+
+**Expected.**
+- Upright, ([1, 0, 0], [0, 1, 0]) → 0°.
+- 10° about x, ([1, 0, 0], [0, cos 10°, sin 10°]) → 10°.
+- 90° about x, ([1, 0, 0], [0, 0, 1]) → 90°.
+- 10° about y, ([cos 10°, 0, −sin 10°], [0, 1, 0]) → 10°.
+- 30° about z (yaw only), ([cos 30°, sin 30°, 0], [−sin 30°, cos 30°, 0]) → 0°: yaw is not tilt.
+
+All to 1e-9°.
+
+## 21. `test_tilt_deg_nan`
+
+**Goal.** A NaN entry in either column gives a NaN tilt, so the env can tell a missing reading
+from an upright tool.
+
+## 22. `test_tilt_penalty_air` (one case per tilt)
+
+**Goal.** Before the plug first touches the socket, the tilt term is free up to 5° and then
+−0.05 · ((tilt − 5) / 5)², reaching −0.05 at the 10° abort level and staying there above it.
+
+**Why.** Start tilt (up to 2° per axis) plus the told-orientation error (up to 3° per axis) can
+leave the tool a few degrees off GIVEN +z before the policy does anything; that much costs
+nothing. Above it, tilting in the air has no use.
+
+**Expected.** 0° → 0, 5° → 0, 7.5° → −0.0125, 10° → −0.05, 20° → −0.05, NaN → 0.
+
+## 23. `test_tilt_penalty_touched` (one case per tilt)
+
+**Goal.** After the first touch the limits widen: free up to 20°, then
+−0.05 · ((tilt − 20) / 10)², reaching −0.05 at the 30° abort level and staying there above it.
+
+**Why.** Once in contact, the policy may lean a prong into its slot as a person would. 30° still
+stops the plug from lying on the face, which training run 2026-12-15_035511 ended in 647 times
+(60–115°).
+
+**Expected.** 15° → 0, 20° → 0, 25° → −0.0125, 30° → −0.05, 40° → −0.05.
+
+## 24. `test_terminal_reward_tilt`
+
+**Goal.** A `tilt` abort costs −50, like every other abort.
+
+**Expected.** `terminal_reward('tilt')` = −50.
+
 ## Does not prove
 
 - That the env wires these formulas into its reward correctly. The formulas have body-free
@@ -189,3 +241,9 @@ abort penalty; every real abort still costs −50.
   solver glitch cannot be produced on demand.
 - That 1000 N is the right limit; it only sits well above the largest real impact seen (278 N)
   and well below the glitch reading (8,480 N).
+- That the env picks the right tilt regime (the `touched` latch), reads the tilt from the right
+  observation elements, or orders the `tilt` abort correctly against the others. The air case is
+  covered by `test_rotation_in_air_aborts_tilt` in test_insertion_env.md; the touched regime and
+  the 30° abort have no body test.
+- That 5°/10° and 20°/30° and `W_TILT` = 0.05 are the right values; these tests only check that
+  the code applies them.

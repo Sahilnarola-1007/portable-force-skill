@@ -45,4 +45,4 @@ leave it at 1.0.
 
 - That the training script calls the rule correctly. The script's `Curriculum` callback was
   checked by a 300-step training run starting at difficulty 0, not by a test here.
-- That the env uses the difficulty: see test_insertion_env.md §5–§8.
+- That the env uses the difficulty: see test_insertion_env.md §7–§9.

@@ -1,6 +1,6 @@
 """The reward's progress potential, potential(), and the per-step reward formulas
-(progress_reward, peak_penalty, jam_force_penalty, jam_torque_penalty), on hand-picked values.
-Needs no body.
+(progress_reward, peak_penalty, jam_force_penalty, jam_torque_penalty, tilt_penalty), on
+hand-picked values, plus the tilt angle from the observation's rotation columns. Needs no body.
 
 See test_potential.md for what each test proves and what it does not.
 """
@@ -12,7 +12,8 @@ import pytest
 from portable_force_skill.envs.insertion import (PHI_DEPTH_M, PHI_LATERAL_M, is_sim_glitch,
                                                   jam_force_penalty, jam_torque_penalty,
                                                   peak_penalty, potential, progress_reward,
-                                                  terminal_reward)
+                                                  terminal_reward, tilt_deg_from_rot6,
+                                                  tilt_penalty)
 
 # A plug's seat depth [m]; the potential does not depend on the plug type.
 SEAT_M = 0.0104
@@ -189,3 +190,69 @@ def test_sim_glitch_threshold(F, f_n, expected):
 ])
 def test_terminal_reward(reason, expected):
     assert terminal_reward(reason) == expected
+
+
+# ── tilt ─────────────────────────────────────────────────────────────────────
+
+def _c(deg):
+    """cos and sin of an angle given in degrees."""
+    r = math.radians(deg)
+    return math.cos(r), math.sin(r)
+
+
+def _tilt_cases():
+    """(name, column 0, column 1, expected tilt [deg]) of R_given_tool."""
+    c10, s10 = _c(10.0)
+    c30, s30 = _c(30.0)
+    return [
+        # The tool's axes line up with GIVEN: no tilt.
+        ('upright', [1, 0, 0], [0, 1, 0], 0.0),
+        # Turned 10 deg about x: the tool's y axis leans into GIVEN z.
+        ('10 deg about x', [1, 0, 0], [0, c10, s10], 10.0),
+        # Turned 90 deg about x: the tool lies on its side.
+        ('90 deg about x', [1, 0, 0], [0, 0, 1], 90.0),
+        # Turned 10 deg about y: the tool's x axis leans out of GIVEN z.
+        ('10 deg about y', [c10, 0, -s10], [0, 1, 0], 10.0),
+        # Turned 30 deg about z (yaw): the tool's z axis is still GIVEN z, so no tilt.
+        ('30 deg yaw', [c30, s30, 0], [-s30, c30, 0], 0.0),
+    ]
+
+
+@pytest.mark.parametrize('name, c0, c1, expected', _tilt_cases(),
+                         ids=[case[0] for case in _tilt_cases()])
+def test_tilt_deg_from_rot6(name, c0, c1, expected):
+    assert tilt_deg_from_rot6(c0, c1) == pytest.approx(expected, abs=1e-9), name
+
+
+def test_tilt_deg_nan():
+    # A NaN anywhere in the two columns gives a NaN tilt.
+    assert math.isnan(tilt_deg_from_rot6([1, 0, 0], [0, NAN, 1]))
+    assert math.isnan(tilt_deg_from_rot6([NAN, 0, 0], [0, 1, 0]))
+
+
+@pytest.mark.parametrize('tilt, expected', [
+    (0.0, 0.0),
+    (5.0, 0.0),                    # free level in the air
+    (7.5, -0.0125),                # halfway to the abort: -0.05 * 0.5^2
+    (10.0, -0.05),                 # abort level
+    (20.0, -0.05),                 # above the abort: costs the same as the abort level
+    (NAN, 0.0),                    # a NaN tilt is left to the 'nan' abort
+])
+def test_tilt_penalty_air(tilt, expected):
+    assert tilt_penalty(tilt, touched=False) == pytest.approx(expected, abs=1e-12)
+
+
+@pytest.mark.parametrize('tilt, expected', [
+    (15.0, 0.0),
+    (20.0, 0.0),                   # free level after the first touch
+    (25.0, -0.0125),               # halfway to the abort
+    (30.0, -0.05),                 # abort level
+    (40.0, -0.05),                 # above the abort: costs the same as the abort level
+])
+def test_tilt_penalty_touched(tilt, expected):
+    assert tilt_penalty(tilt, touched=True) == pytest.approx(expected, abs=1e-12)
+
+
+def test_terminal_reward_tilt():
+    # A tilt abort is an abort like any other: -50.
+    assert terminal_reward('tilt') == -50.0
