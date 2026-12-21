@@ -50,7 +50,7 @@ OVERLAP_ABORT_M = 0.0002          # plug-socket penetration that means the solve
 OFF_AXIS_ABORT_M = 0.020          # TRUE lateral distance beyond this ends the episode
 
 # Reward v1, per policy step. Written into each training run's config.json.
-REWARD_VERSION = 'v1'
+REWARD_VERSION = 'v1.1'
 #
 # Progress term: W_PROGRESS * (Phi_now - Phi_prev), with Phi from potential() worked out from
 # the real tip position on every step, the step that ends the episode included. Over a whole
@@ -76,6 +76,24 @@ W_JAM_TAU = 2.0
 # [N.m] ||tx, ty|| (TOOL frame) above this is penalised. Picked as about the torque of the
 # 15 N free sideways force on a lever of roughly 0.1 m; an approximate value, not a measured one.
 JAM_FREE_NM = 1.5
+# Caps on the force readings used by the peak and jamming terms. Each reading is cut down to
+# its cap before the free level is taken off and the excess is squared, so one step can never
+# cost more than a fixed amount: at most -3.125 for peak, -1.125 for jam force and -2.0 for
+# jam torque.
+# Why: the penalty grows with the square of the reading, so a single absurd reading can swamp
+# everything else. In training run 2026-12-15_035511 (episode 635) the simulator reported
+# 7,686 N sideways on one cycle; squared by the jam term, that gave a reward of about -147,000
+# on a single step, and that one value spoiled the critic for the rest of the run. A reading
+# above an abort limit already ends the episode with R_ABORT (-50), which is the price of
+# going there, so the shaping terms stop growing at the abort limit.
+# The first two caps must stay equal to the adapter's abort limits (kForceOverloadN and
+# kLateralOverloadN in kinova_lowlevel's LoopConstants.hpp); if either limit changes, change
+# the cap with it.
+PEAK_CAP_N = 50.0                 # [N] f_n, same as the overload abort
+JAM_CAP_N = 30.0                  # [N] ||Fx, Fy|| (TOOL frame), same as the lateral abort
+# [N.m] ||tx, ty|| (TOOL frame). There is no torque abort to match; at 3.5 N.m the torque term
+# is -2.0 per cycle.
+JAM_CAP_NM = 3.5
 W_ROUGH = 0.05
 W_TIME = 0.01
 R_SUCCESS = 100.0
@@ -145,38 +163,45 @@ def peak_penalty(f_n_cycles):
     """Peak force term of one policy step (0 or negative).
 
     f_n_cycles: f_n [N] of each control cycle of the step, along GIVEN +z, positive = pressing.
-    Takes the largest finite f_n of the step (0 if no cycle has a finite one); only the part
-    above PEAK_FREE_N costs, growing with its square.
+    Takes the largest finite f_n of the step (0 if no cycle has a finite one) and cuts it down
+    to PEAK_CAP_N; only the part above PEAK_FREE_N costs, growing with its square.
     """
-    peak = max(_finite(f_n_cycles), default=0.0)
+    # Largest finite f_n of the step, then capped, so the term can never go below
+    # -W_PEAK * ((PEAK_CAP_N - PEAK_FREE_N) / REWARD_SCALE_F)^2.
+    peak = min(max(_finite(f_n_cycles), default=0.0), PEAK_CAP_N)
     return -W_PEAK * max(0.0, (peak - PEAK_FREE_N) / REWARD_SCALE_F) ** 2
 
 
-def _mean_excess_sq(values, free, scale):
-    """Mean over the finite entries of max(0, (v - free) / scale)^2; 0 if none is finite."""
+def _mean_excess_sq(values, free, scale, cap):
+    """Mean over the finite entries of max(0, (min(v, cap) - free) / scale)^2; 0 if none is
+    finite."""
     vals = _finite(values)
     if not vals:
         return 0.0
-    return sum(max(0.0, (v - free) / scale) ** 2 for v in vals) / len(vals)
+    # Each value is cut down to the cap first, so one huge reading adds at most a fixed
+    # amount to the mean.
+    return sum(max(0.0, (min(v, cap) - free) / scale) ** 2 for v in vals) / len(vals)
 
 
 def jam_force_penalty(F_lat_cycles):
     """Sideways-force term of one policy step (0 or negative).
 
-    F_lat_cycles: ||Fx, Fy|| [N] of each control cycle of the step, TOOL frame. Each cycle
-    costs max(0, (F_lat - JAM_FREE_N) / REWARD_SCALE_F)^2; the term is -W_JAM_F times the mean
-    of that cost over the step's cycles. Cycles with a non-finite value are left out of the mean.
+    F_lat_cycles: ||Fx, Fy|| [N] of each control cycle of the step, TOOL frame. Each cycle's
+    value is cut down to JAM_CAP_N, then costs max(0, (F_lat - JAM_FREE_N) / REWARD_SCALE_F)^2;
+    the term is -W_JAM_F times the mean of that cost over the step's cycles. Cycles with a
+    non-finite value are left out of the mean.
     """
-    return -W_JAM_F * _mean_excess_sq(F_lat_cycles, JAM_FREE_N, REWARD_SCALE_F)
+    return -W_JAM_F * _mean_excess_sq(F_lat_cycles, JAM_FREE_N, REWARD_SCALE_F, JAM_CAP_N)
 
 
 def jam_torque_penalty(tau_lat_cycles):
     """Tilting-torque term of one policy step (0 or negative).
 
     tau_lat_cycles: ||tx, ty|| [N.m] of each control cycle of the step, TOOL frame. Same shape
-    as jam_force_penalty(), with JAM_FREE_NM, REWARD_SCALE_TAU and W_JAM_TAU.
+    as jam_force_penalty(), with JAM_CAP_NM, JAM_FREE_NM, REWARD_SCALE_TAU and W_JAM_TAU.
     """
-    return -W_JAM_TAU * _mean_excess_sq(tau_lat_cycles, JAM_FREE_NM, REWARD_SCALE_TAU)
+    return -W_JAM_TAU * _mean_excess_sq(tau_lat_cycles, JAM_FREE_NM, REWARD_SCALE_TAU,
+                                        JAM_CAP_NM)
 
 
 def _rot(axis, a):

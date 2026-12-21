@@ -101,6 +101,47 @@ Non-finite cycles are left out of the mean.
 
 **Expected.** 0.8 N·m → 0, 2.5 N·m → −0.5, 3.5 N·m → −2.0.
 
+## 14. `test_peak_capped`
+
+**Goal.** f_n above `PEAK_CAP_N` (50 N) costs the same as 50 N.
+
+**Why.** The peak term grows with the square of f_n. A reading above 50 N already trips the
+overload abort, which ends the episode with −50, so the term stops growing there.
+
+**Expected.** 255 N → −3.125, 50 N → −3.125, [NaN, 255] N → −3.125 (the NaN is skipped, the
+large reading is capped).
+
+## 15. `test_jam_force_capped`
+
+**Goal.** A sideways force above `JAM_CAP_N` (30 N) costs the same as 30 N, and the capped cycle
+still counts once in the mean.
+
+**Why.** 30 N is the lateral abort limit; above it the abort already ends the episode with −50.
+
+**Expected.** 7685.7 N → −1.125, [0, 7685.7] N → −0.5625, 30 N → −1.125.
+
+## 16. `test_jam_torque_capped`
+
+**Goal.** A tilting torque above `JAM_CAP_NM` (3.5 N·m) costs the same as 3.5 N·m.
+
+**Why.** There is no torque abort to match, so the cap is set where the term reaches −2.0 per
+cycle.
+
+**Expected.** 476.3 N·m → −2.0, [0, 476.3] N·m → −1.0.
+
+## 17. `test_episode_635_abort_step`
+
+**Goal.** Regression test for episode 635 of training run 2026-12-15_035511, cut down to two
+cycles: one quiet cycle and the bad simulator reading.
+
+**Why.** On that step the simulator reported 7,686 N sideways on one cycle. The squared jam force
+term alone gave about −147,000, and the three force terms together about −203,460, on a single
+step; that one value spoiled the critic for the rest of the run.
+
+**Expected.** f_n [0, 34.7] N, ‖Fx, Fy‖ [0, 7685.7] N, ‖τx, τy‖ [0, 476.3] N·m give peak ≈ −0.470
+(34.7 N is below the cap, so unchanged), jam force −0.5625 and jam torque −1.0; their sum is above
+−2.1. The test prints the three terms and their sum.
+
 ## Does not prove
 
 - That the env wires these formulas into its reward correctly. The formulas have body-free
@@ -108,5 +149,9 @@ Non-finite cycles are left out of the mean.
   in an abort) is covered by `test_reward_v1_terms_and_summary` in test_insertion_env.md.
 - Behaviour past the seat. The depth term is linear, so depth beyond the seat keeps raising Φ
   above 0; no case checks that region.
-- That the free levels (25 N, 15 N, 1.5 N·m) are the right values; these tests only check that
-  the code applies them.
+- That the free levels (25 N, 15 N, 1.5 N·m) and the caps (50 N, 30 N, 3.5 N·m) are the right
+  values; these tests only check that the code applies them.
+- That `PEAK_CAP_N` and `JAM_CAP_N` still equal the adapter's abort limits; nothing checks the
+  two against each other.
+- What the real episode 635 step looked like cycle by cycle; the regression case keeps only the
+  quiet cycle and the bad reading.

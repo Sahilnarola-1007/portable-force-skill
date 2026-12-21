@@ -117,3 +117,47 @@ def test_jam_force_mean_over_cycles():
 def test_jam_torque_values(tau_lat, expected):
     # Free up to 1.5 N.m; above it -2 * ((tau_lat - 1.5) / 2)^2.
     assert jam_torque_penalty([tau_lat]) == pytest.approx(expected, abs=1e-12)
+
+
+# ── caps on the force terms ──────────────────────────────────────────────────
+
+def test_peak_capped():
+    # f_n above 50 N (the overload abort) costs the same as 50 N: -2 * ((50 - 25) / 20)^2.
+    assert peak_penalty([255.0]) == pytest.approx(-3.125, abs=1e-12)
+    assert peak_penalty([50.0]) == pytest.approx(-3.125, abs=1e-12)
+    # A NaN cycle beside a huge reading: the NaN is skipped, the huge reading is capped.
+    assert peak_penalty([NAN, 255.0]) == pytest.approx(-3.125, abs=1e-12)
+
+
+def test_jam_force_capped():
+    # ||Fx, Fy|| above 30 N (the lateral abort) costs the same as 30 N: -2 * ((30 - 15) / 20)^2.
+    assert jam_force_penalty([7685.7]) == pytest.approx(-1.125, abs=1e-12)
+    # The capped cycle still counts once in the mean: half of 1.125.
+    assert jam_force_penalty([0.0, 7685.7]) == pytest.approx(-0.5625, abs=1e-12)
+    assert jam_force_penalty([30.0]) == pytest.approx(-1.125, abs=1e-12)
+
+
+def test_jam_torque_capped():
+    # ||tx, ty|| above 3.5 N.m costs the same as 3.5 N.m: -2 * ((3.5 - 1.5) / 2)^2.
+    assert jam_torque_penalty([476.3]) == pytest.approx(-2.0, abs=1e-12)
+    assert jam_torque_penalty([0.0, 476.3]) == pytest.approx(-1.0, abs=1e-12)
+
+
+def test_episode_635_abort_step():
+    # The step that ended episode 635 of run 2026-12-15_035511, cut down to two cycles: one
+    # quiet cycle and the bad simulator reading. Before the caps the three terms summed to
+    # about -203,460 (jam force alone about -147,000).
+    f_n = [0.0, 34.7]
+    F_lat = [0.0, 7685.7]
+    tau_lat = [0.0, 476.3]
+    peak = peak_penalty(f_n)
+    jam_f = jam_force_penalty(F_lat)
+    jam_tau = jam_torque_penalty(tau_lat)
+    total = peak + jam_f + jam_tau
+    print(f'\nepisode 635 abort step: peak {peak:.4f}, jam force {jam_f:.4f}, '
+          f'jam torque {jam_tau:.4f}, sum {total:.4f}')
+    # 34.7 N is below the 50 N cap, so the peak term is unchanged: -2 * ((34.7 - 25) / 20)^2.
+    assert peak == pytest.approx(-0.470450, abs=1e-6)
+    assert jam_f == pytest.approx(-0.5625, abs=1e-12)
+    assert jam_tau == pytest.approx(-1.0, abs=1e-12)
+    assert total > -2.1
