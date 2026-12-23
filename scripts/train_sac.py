@@ -6,7 +6,8 @@ normaliser would make the policy depend on the statistics of the body it was tra
 
 Outputs, all in --out-dir (default ~/kinova_learning/runs/train/<timestamp>):
   config.json       arguments, SAC hyperparameters, package versions, git SHAs of both repos,
-                    and the demonstration statistics when --demo-steps is used
+                    and the demonstration statistics when --demos is used
+  demo_episodes.csv one row per demonstration episode, in play order (only with --demos)
   episodes.csv      one row per finished training episode
   force_traces/     ep<N>.npz, a per-cycle force trace of training episodes that ended in
                     'overload' or 'lateral' or had a peak |F| above FORCE_TRACE_PEAK_N, at
@@ -17,9 +18,14 @@ Outputs, all in --out-dir (default ~/kinova_learning/runs/train/<timestamp>):
   checkpoints/      a model every --checkpoint-every environment steps
   final_model.zip   the model after --steps environment steps
 
---demo-steps N fills the replay buffer, before training starts, with at least N transitions
-of the scripted centering policy (scripts/baseline_centering.py) at difficulty 0. These
-episodes are not in episodes.csv and do not count toward --steps or the curriculum.
+--demos fills the replay buffer, before training starts, with episodes of the scripted align
+teacher (AlignTeacher in scripts/baseline_centering.py). The episodes are balanced over
+buckets: every plug type at difficulty 0 and at difficulty 1. Each new episode goes to the
+next bucket in a fixed rotation, skipping buckets that already have --demo-successes
+successes. It stops when every bucket has its quota, or when --demo-max-steps transitions are
+in (the running episode is still played to its end). Every episode goes into the buffer,
+success or not. These episodes are not in episodes.csv and do not count toward --steps or the
+curriculum.
 
 Run with the venv that carries the training stack and the Kinova body on the path:
   PYTHONPATH=src:$KA/install/kinova_py/lib/python3.12/site-packages \\
@@ -53,11 +59,12 @@ from portable_force_skill import contract as C
 from portable_force_skill.bodies import BODIES
 from portable_force_skill.curriculum import CurriculumLevels
 from portable_force_skill.envs.insertion import REWARD_VERSION, TERMINATIONS, InsertionEnv
+from portable_force_skill.tasks.plug_socket import PLUG_TYPES
 
-# The scripted centering policy used for the demonstrations. It lives beside this script in
+# The scripted align teacher used for the demonstrations. It lives beside this script in
 # scripts/, which Python puts first on the import path when this file is run; importing it
 # does not run its main().
-from baseline_centering import centering_action
+from baseline_centering import AlignTeacher
 
 # The root folder of this repository (one level above scripts/). Used to record its git state.
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -79,6 +86,12 @@ FORCE_TRACE_PEAK_N = 40.0
 
 # Demonstration episodes use seeds from here upward, far from the seeds training starts at.
 DEMO_SEED_START = 10000
+# The difficulties the demonstrations are balanced over: no GIVEN-frame error, and the full
+# error. Together with PLUG_TYPES they make the buckets (see demo_buckets).
+DEMO_DIFFICULTIES = (0.0, 1.0)
+# Columns of demo_episodes.csv, one row per demonstration episode.
+DEMO_CSV_FIELDS = ('episode', 'bucket', 'seed', 'plug_type', 'difficulty', 'termination',
+                   'success', 'length_steps', 'return')
 
 
 # Reads the command-line options. The program description is the first line of the
@@ -105,11 +118,23 @@ def parse_args():
     # portable_force_skill/curriculum.py). Off: the full error ranges from the first episode.
     p.add_argument('--curriculum', action='store_true',
                    help='curriculum on the GIVEN-frame error')
-    # Fill the replay buffer with scripted centering episodes before training (0 = none).
-    p.add_argument('--demo-steps', type=int, default=0,
-                   help='at least this many demonstration transitions in the replay buffer '
-                        'before training; the episode that reaches it is played to its end')
-    return p.parse_args()
+    # Fill the replay buffer with scripted align-teacher episodes before training. Off by
+    # default; the two options after it only matter when it is on.
+    p.add_argument('--demos', action='store_true',
+                   help='demonstrations from the align teacher before training')
+    # How many successful episodes each (plug type, difficulty) bucket must collect.
+    p.add_argument('--demo-successes', type=int, default=10,
+                   help='successes per (plug type, difficulty) bucket')
+    # Most transitions the demonstrations may add; the episode that reaches it still ends.
+    p.add_argument('--demo-max-steps', type=int, default=300_000,
+                   help='stop starting new demonstration episodes at this many transitions')
+    args = p.parse_args()
+    # A quota or a cap below 1 would collect nothing; refuse it instead of running silently.
+    if args.demo_successes < 1:
+        p.error('--demo-successes must be at least 1')
+    if args.demo_max_steps < 1:
+        p.error('--demo-max-steps must be at least 1')
+    return args
 
 
 # Records which version of the code produced a run: the commit SHA, and whether there were
@@ -431,24 +456,73 @@ class WallClock(BaseCallback):
         return True
 
 
-# Plays the scripted centering policy in `env` and adds every transition to the SAC replay
-# buffer, until at least `n_steps` transitions are in; the episode that reaches the count is
-# played to its end, so every demonstration episode is complete. Runs at difficulty 0 (no
-# GIVEN-frame error) and puts the env's difficulty back as it was afterwards. Returns the
-# statistics written to config.json.
-def add_demonstrations(model, env, n_steps):
+# The demonstration buckets in the fixed order of the rotation: every plug type at
+# difficulty 0 first, then every plug type at difficulty 1.
+def demo_buckets():
+    return [(p, d) for d in DEMO_DIFFICULTIES for p in PLUG_TYPES]
+
+
+# Short name of a bucket for printouts and demo_episodes.csv, e.g. 'nema3@d0'.
+def bucket_name(plug_type, difficulty):
+    return f'{plug_type}@d{difficulty:g}'
+
+
+# Plays the scripted teacher in `env` and adds every transition to the SAC replay buffer.
+#
+# The episodes are spread over the buckets of demo_buckets(). Each new episode goes to the
+# next bucket after the one the last episode used, skipping buckets that already have
+# `successes_per_bucket` successes. The plug type is set through the reset options and the
+# difficulty with env.set_difficulty; the seed is DEMO_SEED_START + the episode's index in
+# play order. Before each new episode it stops if every bucket is full, or if `max_steps`
+# transitions are already in (cap). An episode, once started, is always played to its end.
+#
+# Every episode goes into the buffer, success or not. The env's difficulty is put back as it
+# was afterwards, even if something fails partway. With `csv_path`, one row per episode is
+# written there (DEMO_CSV_FIELDS). Returns the statistics written to config.json.
+def add_demonstrations(model, env, teacher, successes_per_bucket, max_steps, csv_path=None):
+    buckets = demo_buckets()
+    # Running totals for each bucket, in the same order as `buckets`.
+    per_bucket = [dict(plug_type=p, difficulty=d, episodes=0, successes=0, transitions=0,
+                       terminations=collections.Counter(), seeds=[]) for p, d in buckets]
     old_difficulty = env.difficulty
-    env.set_difficulty(0.0)
     steps = 0
     seeds = []
     terminations = collections.Counter()
+    # Index of the bucket the last episode used; -1 so the first episode takes bucket 0.
+    last = -1
+    cap_hit = False
+    csv_file = writer = None
     try:
-        while steps < n_steps:
+        if csv_path is not None:
+            csv_file = open(csv_path, 'w', newline='')
+            writer = csv.DictWriter(csv_file, fieldnames=DEMO_CSV_FIELDS)
+            writer.writeheader()
+        while True:
+            # Stop when every bucket has its quota ...
+            if all(b['successes'] >= successes_per_bucket for b in per_bucket):
+                break
+            # ... or when the cap is reached with some buckets still short.
+            if steps >= max_steps:
+                cap_hit = True
+                break
+            # The next bucket after the last one used that is not yet full, wrapping round.
+            n = len(buckets)
+            i = next(j % n for j in range(last + 1, last + 1 + n)
+                     if per_bucket[j % n]['successes'] < successes_per_bucket)
+            last = i
+            plug_type, difficulty = buckets[i]
+            b = per_bucket[i]
+
+            # Set up the episode exactly as baseline_centering.run_episode does: reset the env
+            # (difficulty first, since reset draws the frame error with it), then the teacher.
             seed = DEMO_SEED_START + len(seeds)
             seeds.append(seed)
-            obs, _ = env.reset(seed=seed)
+            env.set_difficulty(difficulty)
+            obs, _ = env.reset(seed=seed, options={'plug_type': plug_type})
+            teacher.reset()
+            length = 0
             while True:
-                action = centering_action(obs)
+                action = teacher.act(obs)
                 next_obs, reward, terminated, truncated, info = env.step(action)
                 done = terminated or truncated
                 # The buffer takes one row per parallel env, so each value gets a leading
@@ -462,18 +536,68 @@ def add_demonstrations(model, env, n_steps):
                     np.array([reward], dtype=np.float32), np.array([done]),
                     [{'TimeLimit.truncated': bool(truncated and not terminated)}])
                 steps += 1
+                length += 1
                 obs = next_obs
                 if done:
-                    terminations[info['episode_summary']['termination']] += 1
                     break
+
+            # Book the finished episode in its bucket and in the totals.
+            s = info['episode_summary']
+            success = s['termination'] == 'success'
+            b['episodes'] += 1
+            b['successes'] += int(success)
+            b['transitions'] += length
+            b['terminations'][s['termination']] += 1
+            b['seeds'].append(seed)
+            terminations[s['termination']] += 1
+            if writer is not None:
+                # Return computed as in baseline_centering: the sum of all reward terms.
+                writer.writerow(dict(
+                    episode=len(seeds) - 1, bucket=bucket_name(plug_type, difficulty), seed=seed,
+                    plug_type=plug_type, difficulty=difficulty, termination=s['termination'],
+                    success=int(success), length_steps=length,
+                    **{'return': sum(s['reward_totals'].values())}))
+                csv_file.flush()
+            if success and b['successes'] == successes_per_bucket:
+                print(f'[demo] bucket {bucket_name(plug_type, difficulty)} full after '
+                      f"{b['episodes']} episodes ({steps} transitions in total)", flush=True)
     finally:
         env.set_difficulty(old_difficulty)
+        if csv_file is not None:
+            csv_file.close()
+
+    # Buckets that did not reach the quota (only possible when the cap stopped it).
+    short = [dict(bucket=bucket_name(b['plug_type'], b['difficulty']), successes=b['successes'])
+             for b in per_bucket if b['successes'] < successes_per_bucket]
     successes = terminations.get('success', 0)
-    stats = dict(steps_requested=n_steps, steps_actual=steps, episodes=len(seeds),
-                 successes=successes, success_rate=successes / len(seeds) if seeds else 0.0,
-                 terminations=dict(sorted(terminations.items())), seeds=seeds, difficulty=0.0)
-    print(f"[demo] {steps} transitions from {len(seeds)} episodes, {successes} successes, "
-          f"terminations {stats['terminations']}", flush=True)
+    stats = dict(
+        teacher=type(teacher).__name__,
+        teacher_constants=teacher.constants(),
+        successes_per_bucket=successes_per_bucket,
+        max_steps=max_steps,
+        cap_hit=cap_hit,
+        short_buckets=short,
+        buckets=[dict(b, terminations=dict(sorted(b['terminations'].items())))
+                 for b in per_bucket],
+        episodes=len(seeds),
+        successes=successes,
+        success_rate=successes / len(seeds) if seeds else 0.0,
+        transitions=steps,
+        terminations=dict(sorted(terminations.items())),
+        seeds=seeds,
+    )
+
+    # Summary table: one line per bucket, then the totals.
+    print(f'[demo] {stats["teacher"]}: {steps} transitions from {len(seeds)} episodes, '
+          f'{successes} successes', flush=True)
+    for b in stats['buckets']:
+        print(f"[demo]   {bucket_name(b['plug_type'], b['difficulty']):12s} "
+              f"episodes {b['episodes']:4d}  successes {b['successes']:3d}  "
+              f"transitions {b['transitions']:7d}  {b['terminations']}", flush=True)
+    if cap_hit:
+        print(f'[demo] cap of {max_steps} transitions reached; short buckets: '
+              + ', '.join(f"{x['bucket']} {x['successes']}/{successes_per_bucket}"
+                          for x in short), flush=True)
     return stats
 
 
@@ -502,7 +626,10 @@ def main():
     # Demonstrations go into the replay buffer before training. learn() later resets the env
     # with the seed SAC stored when it was built, so the training episodes are the same
     # whether or not demonstrations ran first.
-    demo = add_demonstrations(model, env, args.demo_steps) if args.demo_steps > 0 else None
+    demo = (add_demonstrations(model, env, AlignTeacher(), args.demo_successes,
+                               args.demo_max_steps,
+                               csv_path=os.path.join(out_dir, 'demo_episodes.csv'))
+            if args.demos else None)
 
     # Everything needed to understand or repeat this run later: the arguments, the SAC
     # settings actually in use, the observation and action sizes, library versions, and the
@@ -532,7 +659,7 @@ def main():
         curriculum=(dict(enabled=True, levels=list(levels.levels), window=levels.window,
                          promote_at=levels.promote_at, start_level=levels.difficulty)
                     if levels is not None else dict(enabled=False)),
-        # The demonstration episodes (None without --demo-steps).
+        # The demonstration episodes (None without --demos).
         demo=demo,
         # When a training episode's per-cycle force trace is saved.
         force_traces=dict(per_window=FORCE_TRACE_PER_WINDOW,
